@@ -18,10 +18,12 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	mrand "math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -58,7 +60,18 @@ type MeshConfig struct {
 	Mint      uint64 // preuve de travail de Key
 	MintBits  int
 	Official  []string
+	// VolunteerExit : ce relais bénévole accepte aussi d'être la SORTIE de
+	// circuits (il lit alors les demandes, sous pseudonyme jetable, jamais
+	// l'adresse du membre ; tout ce qu'il transmet est signé et vérifié).
+	VolunteerExit bool
+	// MinVolunteerAge : ancienneté avant qu'un relais bénévole soit proposé
+	// aux membres (défaut 24 h : une armée de relais créés d'un coup est inutile).
+	MinVolunteerAge time.Duration
 }
+
+// RampVolunteer : ancienneté au bout de laquelle un relais bénévole est choisi
+// à plein régime (avant, il l'est proportionnellement moins).
+const RampVolunteer = 14 * 24 * time.Hour
 
 // DefaultVolunteerBits : preuve de travail exigée d'un relais bénévole.
 const DefaultVolunteerBits = 20
@@ -77,7 +90,10 @@ type mesh struct {
 	upgr   websocket.Upgrader
 	nextQ  atomic.Uint64
 	mu     sync.RWMutex
-	links  map[string]*link // clé hex → liaison
+	links  map[string]*link     // clé hex → liaison
+	seen   map[string]time.Time // relais bénévole → première connexion
+	salt   []byte               // sel des familles (renouvelé chaque jour)
+	saltAt time.Time
 	routes map[string]route // pair distant → liaison par laquelle il a écrit
 }
 
@@ -90,7 +106,10 @@ type link struct {
 	m         *mesh
 	key       string
 	origin    bool
-	volunteer bool // relais bénévole caché : trames de circuit uniquement
+	volunteer bool   // relais bénévole caché : droits réduits
+	exit      bool   // bénévole qui accepte d'être sortie de circuit
+	family    string // réseau d'origine (/24 ou /48), haché avec un sel du jour : jamais l'adresse
+	rpc       *bucket
 	conn      *wire.Conn
 	mu        sync.Mutex
 	index     map[string][]wire.HostInfo // racine → bénévoles du relais voisin
@@ -138,6 +157,7 @@ func (b *Broker) EnableMesh(cfg MeshConfig) error {
 		self:   hex.EncodeToString(cfg.Key.Public().(ed25519.PublicKey)),
 		links:  map[string]*link{},
 		routes: map[string]route{},
+		seen:   map[string]time.Time{},
 		upgr: websocket.Upgrader{
 			ReadBufferSize: 32 << 10, WriteBufferSize: 32 << 10, HandshakeTimeout: 5 * time.Second,
 			Subprotocols: []string{wire.MeshSubprotocol},
@@ -157,6 +177,11 @@ func (b *Broker) EnableMesh(cfg MeshConfig) error {
 	}
 	if cfg.MaxVolunteers == 0 {
 		m.cfg.MaxVolunteers = 5000
+	}
+	if cfg.MinVolunteerAge == 0 {
+		m.cfg.MinVolunteerAge = 24 * time.Hour
+	} else if cfg.MinVolunteerAge < 0 {
+		m.cfg.MinVolunteerAge = 0
 	}
 	if !cfg.HasOrigin && m.up == nil && !cfg.Volunteer {
 		return errors.New("mesh: un relais sans origine a besoin d'un relais amont")
@@ -180,7 +205,7 @@ func (b *Broker) MeshHandler() http.Handler {
 			return
 		}
 		c := wire.NewConn(ws)
-		l, err := m.accept(c)
+		l, err := m.accept(c, r.RemoteAddr)
 		if err != nil {
 			_ = c.Close()
 			return
@@ -216,10 +241,15 @@ func (b *Broker) RunMesh(ctx context.Context) {
 
 // --- poignée de main ------------------------------------------------------
 
-const kindVolunteer = "volunteer"
+const (
+	kindVolunteer     = "volunteer"
+	kindVolunteerExit = "volunteer-exit"
+)
 
 func (m *mesh) kind() string {
 	switch {
+	case m.cfg.Volunteer && m.cfg.VolunteerExit:
+		return kindVolunteerExit
 	case m.cfg.Volunteer:
 		return kindVolunteer
 	case m.cfg.HasOrigin:
@@ -275,7 +305,7 @@ func (b *Broker) officialRelays() []string {
 	return cat.Relays.Relays
 }
 
-func (m *mesh) accept(c *wire.Conn) (*link, error) {
+func (m *mesh) accept(c *wire.Conn, remote string) (*link, error) {
 	nA := nonce32()
 	if err := c.Send(&wire.Frame{T: wire.TMeshHello, H: wire.Header{Nonce: nA, Kind: m.kind()}}); err != nil {
 		return nil, err
@@ -293,7 +323,7 @@ func (m *mesh) accept(c *wire.Conn) (*link, error) {
 	if !m.allowed(pub) {
 		// relais bénévole caché : admis automatiquement si sa clé a coûté une
 		// preuve de travail, avec des droits réduits (circuits seulement)
-		if m.cfg.Volunteer || !m.cfg.AcceptVolunteers || f.H.Kind != kindVolunteer ||
+		if m.cfg.Volunteer || !m.cfg.AcceptVolunteers || (f.H.Kind != kindVolunteer && f.H.Kind != kindVolunteerExit) ||
 			f.H.MintBits < m.cfg.VolunteerBits || !peerid.CheckMint(pub, f.H.Mint, f.H.MintBits) ||
 			m.volunteerCount() >= m.cfg.MaxVolunteers {
 			return nil, errors.New("mesh: relais non autorisé")
@@ -308,7 +338,47 @@ func (m *mesh) accept(c *wire.Conn) (*link, error) {
 		return nil, err
 	}
 	_ = c.SetReadDeadline(time.Now().Add(wire.PongWait))
-	return m.newLink(hex.EncodeToString(pub), f.H.Kind == "origin" && !volunteer, volunteer, c), nil
+	l := m.newLink(hex.EncodeToString(pub), f.H.Kind == "origin" && !volunteer, volunteer, c)
+	if volunteer {
+		l.exit = f.H.Kind == kindVolunteerExit
+		l.family = m.familyOf(remote)
+		l.rpc = newBucket(10, 40) // documents signés et morceaux : 10 demandes/s
+		m.mu.Lock()
+		if _, ok := m.seen[l.key]; !ok {
+			m.seen[l.key] = time.Now()
+		}
+		m.mu.Unlock()
+	}
+	return l, nil
+}
+
+// familyOf : même réseau (/24 IPv4, /48 IPv6) = même famille. Seule une
+// empreinte salée (sel aléatoire renouvelé chaque jour) est publiée : elle
+// permet aux membres d'éviter deux relais d'un même opérateur sans jamais
+// révéler d'adresse.
+func (m *mesh) familyOf(remote string) string {
+	host, _, err := net.SplitHostPort(remote)
+	if err != nil {
+		host = remote
+	}
+	ip := net.ParseIP(host)
+	var prefix string
+	switch {
+	case ip == nil:
+		prefix = "?"
+	case ip.To4() != nil:
+		prefix = ip.Mask(net.CIDRMask(24, 32)).String()
+	default:
+		prefix = ip.Mask(net.CIDRMask(48, 128)).String()
+	}
+	m.mu.Lock()
+	if m.salt == nil || time.Since(m.saltAt) > 24*time.Hour {
+		m.salt, m.saltAt = nonce32(), time.Now()
+	}
+	salt := m.salt
+	m.mu.Unlock()
+	h := sha256.Sum256(append(append([]byte{}, salt...), prefix...))
+	return hex.EncodeToString(h[:6])
 }
 
 func (m *mesh) dial(ctx context.Context, e *relayEntry) (*link, error) {
@@ -409,7 +479,7 @@ func (m *mesh) run(l *link) {
 			}
 		}
 	}()
-	if !l.volunteer && !m.cfg.Volunteer {
+	if (!l.volunteer || l.exit) && !m.cfg.Volunteer {
 		l.sendIndex(m.localIndex())
 	}
 	for {
@@ -417,8 +487,16 @@ func (m *mesh) run(l *link) {
 		if err != nil {
 			return
 		}
-		if l.volunteer && f.T != wire.TCircCreate && f.T != wire.TCircCreated && f.T != wire.TCircCell && f.T != wire.TCircDestroy {
-			continue // relais bénévole : ni annuaire, ni transfert, ni accès à l'origine
+		if l.volunteer {
+			switch f.T {
+			case wire.TCircCreate, wire.TCircCreated, wire.TCircCell, wire.TCircDestroy:
+			case wire.TFwd, wire.TMeshRPC: // seulement en tant que sortie de circuit
+				if !l.exit {
+					continue
+				}
+			default:
+				continue // jamais d'annuaire ni de réponse venant d'un bénévole
+			}
 		}
 		switch f.T {
 		case wire.TMeshIndex:
@@ -481,11 +559,14 @@ func (m *mesh) publishIndex() {
 	m.mu.RLock()
 	links := make([]*link, 0, len(m.links))
 	for _, l := range m.links {
-		if !l.volunteer {
+		if !l.volunteer || l.exit {
 			links = append(links, l)
 		}
 	}
 	m.mu.RUnlock()
+	if m.cfg.Volunteer {
+		return // un relais bénévole n'a pas de bénévoles à annoncer
+	}
 	for _, l := range links {
 		l.sendIndex(idx)
 	}
@@ -622,6 +703,20 @@ func (m *mesh) serveRPC(l *link, f *wire.Frame) {
 		_ = l.conn.Send(reply)
 		return
 	}
+	if l.volunteer {
+		switch f.H.Kind {
+		case "catalog", "hosts", "manifest", "chunk": // documents signés et morceaux vérifiables
+			if !l.rpc.take(1) {
+				reply.H.Err = "trop de demandes"
+				_ = l.conn.Send(reply)
+				return
+			}
+		default:
+			reply.H.Err = "refusé"
+			_ = l.conn.Send(reply)
+			return
+		}
+	}
 	o := m.b.origin
 	var data []byte
 	var err error
@@ -742,23 +837,30 @@ func (o *MeshOrigin) Report(reporter, peerID, root string, i int) error {
 	return err
 }
 
-// VolunteerList : relais bénévoles cachés connectés ici, signée par ce relais.
+// volunteerList : relais bénévoles cachés connectés ici, signée par ce relais.
+// Seuls ceux qui ont l'ancienneté minimale sont proposés.
 func (m *mesh) volunteerList() ([]byte, error) {
+	now := time.Now()
+	var es []trust.VolunteerEntry
 	m.mu.RLock()
-	var keys []string
 	for k, l := range m.links {
-		if l.volunteer {
-			keys = append(keys, k)
+		if !l.volunteer {
+			continue
 		}
+		since := m.seen[k]
+		if now.Sub(since) < m.cfg.MinVolunteerAge {
+			continue
+		}
+		es = append(es, trust.VolunteerEntry{Key: k, Family: l.family, Since: since.Unix(), Exit: l.exit})
 	}
 	m.mu.RUnlock()
-	if len(keys) > trust.MaxVolunteerList { // échantillon au hasard
-		mrand.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-		keys = keys[:trust.MaxVolunteerList]
+	if len(es) > trust.MaxVolunteerList { // échantillon au hasard
+		mrand.Shuffle(len(es), func(i, j int) { es[i], es[j] = es[j], es[i] })
+		es = es[:trust.MaxVolunteerList]
 	}
-	v := trust.VolunteerList{Relay: m.self, Issued: time.Now().Unix(), Volunteers: keys}
+	v := trust.VolunteerList{Relay: m.self, Issued: now.Unix(), Volunteers: es}
 	if v.Volunteers == nil {
-		v.Volunteers = []string{}
+		v.Volunteers = []trust.VolunteerEntry{}
 	}
 	if err := v.Sign(m.cfg.Key); err != nil {
 		return nil, err

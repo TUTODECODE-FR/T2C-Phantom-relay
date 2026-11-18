@@ -273,7 +273,7 @@ func (c *circuit) process(p []byte) {
 		_ = next.sendFrame(&wire.Frame{T: wire.TCircCreate, H: wire.Header{Circ: id}, Data: p[33:65]})
 
 	case onion.CmdBegin:
-		if b.mesh.cfg.Volunteer { // relais bénévole : jamais en sortie de circuit
+		if b.mesh.cfg.Volunteer && !b.mesh.cfg.VolunteerExit { // bénévole qui refuse d'être sortie
 			b.destroyCircuit(c, nil)
 			return
 		}
