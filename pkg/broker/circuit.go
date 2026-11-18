@@ -134,7 +134,11 @@ func (b *Broker) onCircuitFrame(from endpoint, f *wire.Frame) {
 func (b *Broker) createCircuit(from endpoint, f *wire.Frame) {
 	cs := b.circs
 	cs.mu.Lock()
-	if len(cs.byPrev) >= maxCircuits || cs.perPeer[from.endpointKey()] >= maxCircuitsPerPeer && limited(from) {
+	limit := maxCircuits
+	if b.mesh.cfg.MaxCircuits > 0 {
+		limit = b.mesh.cfg.MaxCircuits
+	}
+	if len(cs.byPrev) >= limit || cs.perPeer[from.endpointKey()] >= maxCircuitsPerPeer && limited(from) {
 		cs.mu.Unlock()
 		_ = from.sendFrame(&wire.Frame{T: wire.TCircDestroy, H: wire.Header{Circ: f.H.Circ}})
 		return

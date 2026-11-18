@@ -67,14 +67,21 @@ type MeshConfig struct {
 	// MinVolunteerAge : ancienneté avant qu'un relais bénévole soit proposé
 	// aux membres (défaut 24 h : une armée de relais créés d'un coup est inutile).
 	MinVolunteerAge time.Duration
+	// MaxCircuits : circuits portés en même temps (relais caché d'une app : 64).
+	MaxCircuits int
+	// MaxPerFamily : relais bénévoles d'un même réseau acceptés (défaut 8) :
+	// lancer des milliers de relais depuis une poignée de machines ne sert à rien.
+	MaxPerFamily int
 }
 
 // RampVolunteer : ancienneté au bout de laquelle un relais bénévole est choisi
 // à plein régime (avant, il l'est proportionnellement moins).
 const RampVolunteer = 14 * 24 * time.Hour
 
-// DefaultVolunteerBits : preuve de travail exigée d'un relais bénévole.
-const DefaultVolunteerBits = 20
+// DefaultVolunteerBits : preuve de travail exigée d'un relais bénévole
+// (24 bits : quelques secondes une seule fois pour une app, très coûteux pour
+// qui voudrait en créer des milliers).
+const DefaultVolunteerBits = 24
 
 const (
 	meshRPCTimeout = 25 * time.Second
@@ -178,6 +185,9 @@ func (b *Broker) EnableMesh(cfg MeshConfig) error {
 	if cfg.MaxVolunteers == 0 {
 		m.cfg.MaxVolunteers = 5000
 	}
+	if cfg.MaxPerFamily == 0 {
+		m.cfg.MaxPerFamily = 8
+	}
 	if cfg.MinVolunteerAge == 0 {
 		m.cfg.MinVolunteerAge = 24 * time.Hour
 	} else if cfg.MinVolunteerAge < 0 {
@@ -258,6 +268,18 @@ func (m *mesh) kind() string {
 	return ""
 }
 
+func (m *mesh) familyCount(fam string) int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, l := range m.links {
+		if l.volunteer && l.family == fam {
+			n++
+		}
+	}
+	return n
+}
+
 func (m *mesh) volunteerCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -325,7 +347,7 @@ func (m *mesh) accept(c *wire.Conn, remote string) (*link, error) {
 		// preuve de travail, avec des droits réduits (circuits seulement)
 		if m.cfg.Volunteer || !m.cfg.AcceptVolunteers || (f.H.Kind != kindVolunteer && f.H.Kind != kindVolunteerExit) ||
 			f.H.MintBits < m.cfg.VolunteerBits || !peerid.CheckMint(pub, f.H.Mint, f.H.MintBits) ||
-			m.volunteerCount() >= m.cfg.MaxVolunteers {
+			m.volunteerCount() >= m.cfg.MaxVolunteers || m.familyCount(m.familyOf(remote)) >= m.cfg.MaxPerFamily {
 			return nil, errors.New("mesh: relais non autorisé")
 		}
 		volunteer = true
