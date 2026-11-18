@@ -234,6 +234,7 @@ func (b *Broker) RunMesh(ctx context.Context) {
 	defer t.Stop()
 	for {
 		m.connectMissing(ctx)
+		m.applyPolicy()
 		m.publishIndex()
 		b.expireCircuits()
 		select {
@@ -327,6 +328,35 @@ func (b *Broker) officialRelays() []string {
 	return cat.Relays.Relays
 }
 
+// Policy : consignes réseau en cours (nil si aucune ou expirées).
+func (b *Broker) Policy() *trust.NetworkPolicy {
+	_, cat, err := b.catalogDoc()
+	if err != nil || cat == nil {
+		return nil
+	}
+	return cat.Policy
+}
+
+// applyPolicy : coupe les liaisons des bénévoles exclus par les consignes.
+// Les relais officiels ne sont jamais concernés (seule la racine les gère).
+func (m *mesh) applyPolicy() {
+	pol := m.b.Policy()
+	if pol == nil {
+		return
+	}
+	m.mu.RLock()
+	var out []*link
+	for k, l := range m.links {
+		if l.volunteer && pol.Banned(k) {
+			out = append(out, l)
+		}
+	}
+	m.mu.RUnlock()
+	for _, l := range out {
+		_ = l.conn.Close() // run() termine la liaison
+	}
+}
+
 func (m *mesh) accept(c *wire.Conn, remote string) (*link, error) {
 	nA := nonce32()
 	if err := c.Send(&wire.Frame{T: wire.TMeshHello, H: wire.Header{Nonce: nA, Kind: m.kind()}}); err != nil {
@@ -345,9 +375,12 @@ func (m *mesh) accept(c *wire.Conn, remote string) (*link, error) {
 	if !m.allowed(pub) {
 		// relais bénévole caché : admis automatiquement si sa clé a coûté une
 		// preuve de travail, avec des droits réduits (circuits seulement)
+		// les consignes réseau ne peuvent que resserrer ces conditions
+		pol := m.b.Policy()
 		if m.cfg.Volunteer || !m.cfg.AcceptVolunteers || (f.H.Kind != kindVolunteer && f.H.Kind != kindVolunteerExit) ||
-			f.H.MintBits < m.cfg.VolunteerBits || !peerid.CheckMint(pub, f.H.Mint, f.H.MintBits) ||
-			m.volunteerCount() >= m.cfg.MaxVolunteers || m.familyCount(m.familyOf(remote)) >= m.cfg.MaxPerFamily {
+			pol.Banned(hex.EncodeToString(pub)) ||
+			f.H.MintBits < pol.MinBits(m.cfg.VolunteerBits) || !peerid.CheckMint(pub, f.H.Mint, f.H.MintBits) ||
+			m.volunteerCount() >= m.cfg.MaxVolunteers || m.familyCount(m.familyOf(remote)) >= pol.FamilyCap(m.cfg.MaxPerFamily) {
 			return nil, errors.New("mesh: relais non autorisé")
 		}
 		volunteer = true
@@ -863,10 +896,12 @@ func (o *MeshOrigin) Report(reporter, peerID, root string, i int) error {
 // Seuls ceux qui ont l'ancienneté minimale sont proposés.
 func (m *mesh) volunteerList() ([]byte, error) {
 	now := time.Now()
+	pol := m.b.Policy()
 	var es []trust.VolunteerEntry
 	m.mu.RLock()
 	for k, l := range m.links {
-		if !l.volunteer {
+		// mode urgence : annuaire vide, tout passe par les officiels
+		if !l.volunteer || pol.Banned(k) || pol.VolunteerShare() == 0 {
 			continue
 		}
 		since := m.seen[k]
