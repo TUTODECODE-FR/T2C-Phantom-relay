@@ -13,6 +13,7 @@ import (
 
 	"t2c/pkg/relayauth"
 	"t2c/pkg/trust"
+	"t2c/pkg/wire"
 )
 
 // OriginHTTP : client du VPS vers l'API de t2c-serv (via Tailscale).
@@ -103,6 +104,12 @@ func (o *OriginHTTP) AuditExpect(root string, i int, nonce []byte) ([]byte, erro
 
 func (o *OriginHTTP) AuditResult(peerID, root string, ok bool) error {
 	_, err := o.do("POST", "/v1/audit/result", map[string]any{"peer": peerID, "root": root, "ok": ok}, 1024)
+	return err
+}
+
+// Load : rapport de charge de ce relais (voir LoadOrigin).
+func (o *OriginHTTP) Load(r wire.LoadReport) error {
+	_, err := o.do("POST", "/v1/load", r, 1024)
 	return err
 }
 

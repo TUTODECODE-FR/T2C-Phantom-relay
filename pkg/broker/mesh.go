@@ -72,6 +72,9 @@ type MeshConfig struct {
 	// MaxPerFamily : relais bénévoles d'un même réseau acceptés (défaut 8) :
 	// lancer des milliers de relais depuis une poignée de machines ne sert à rien.
 	MaxPerFamily int
+	// LoadEvery : rapport de charge au serveur maison (défaut 1 min ; <0 = jamais).
+	// Les relais bénévoles n'en envoient jamais.
+	LoadEvery time.Duration
 }
 
 // RampVolunteer : ancienneté au bout de laquelle un relais bénévole est choisi
@@ -102,6 +105,7 @@ type mesh struct {
 	salt   []byte               // sel des familles (renouvelé chaque jour)
 	saltAt time.Time
 	routes map[string]route // pair distant → liaison par laquelle il a écrit
+	load   loadState
 }
 
 type route struct {
@@ -123,6 +127,7 @@ type link struct {
 	peers     map[string]bool
 	wait      map[uint64]chan *wire.Frame
 	closed    bool
+	strikes   atomic.Int32 // fautes d'un bénévole depuis le dernier rapport de charge
 }
 
 // relayEntry : une entrée « wss://hôte/v1/ws#k=hex » de la liste signée, ou
@@ -188,6 +193,9 @@ func (b *Broker) EnableMesh(cfg MeshConfig) error {
 	if cfg.MaxPerFamily == 0 {
 		m.cfg.MaxPerFamily = 8
 	}
+	if cfg.LoadEvery == 0 {
+		m.cfg.LoadEvery = time.Minute
+	}
 	if cfg.MinVolunteerAge == 0 {
 		m.cfg.MinVolunteerAge = 24 * time.Hour
 	} else if cfg.MinVolunteerAge < 0 {
@@ -235,6 +243,7 @@ func (b *Broker) RunMesh(ctx context.Context) {
 	for {
 		m.connectMissing(ctx)
 		m.applyPolicy()
+		m.maybeReportLoad()
 		m.publishIndex()
 		b.expireCircuits()
 		select {
@@ -403,6 +412,7 @@ func (m *mesh) accept(c *wire.Conn, remote string) (*link, error) {
 			m.seen[l.key] = time.Now()
 		}
 		m.mu.Unlock()
+		m.load.newVolunteers.Add(1)
 	}
 	return l, nil
 }
@@ -547,9 +557,11 @@ func (m *mesh) run(l *link) {
 			case wire.TCircCreate, wire.TCircCreated, wire.TCircCell, wire.TCircDestroy:
 			case wire.TFwd, wire.TMeshRPC: // seulement en tant que sortie de circuit
 				if !l.exit {
+					l.strikes.Add(1) // un bénévole honnête n'envoie jamais ça
 					continue
 				}
 			default:
+				l.strikes.Add(1)
 				continue // jamais d'annuaire ni de réponse venant d'un bénévole
 			}
 		}
@@ -740,13 +752,14 @@ func (m *mesh) deliverFromLink(l *link, f *wire.Frame) {
 // --- origine via un relais amont ------------------------------------------
 
 type rpcArgs struct {
-	Root     string `json:"root,omitempty"`
-	Index    int    `json:"index,omitempty"`
-	Nonce    []byte `json:"nonce,omitempty"`
-	Peer     string `json:"peer,omitempty"`
-	Site     string `json:"site,omitempty"`
-	Reporter string `json:"reporter,omitempty"`
-	OK       bool   `json:"ok,omitempty"`
+	Root     string           `json:"root,omitempty"`
+	Index    int              `json:"index,omitempty"`
+	Nonce    []byte           `json:"nonce,omitempty"`
+	Peer     string           `json:"peer,omitempty"`
+	Site     string           `json:"site,omitempty"`
+	Reporter string           `json:"reporter,omitempty"`
+	OK       bool             `json:"ok,omitempty"`
+	Load     *wire.LoadReport `json:"load,omitempty"`
 }
 
 // serveRPC : un voisin sans origine demande un document ou un service à l'origine.
@@ -762,11 +775,13 @@ func (m *mesh) serveRPC(l *link, f *wire.Frame) {
 		switch f.H.Kind {
 		case "catalog", "hosts", "manifest", "chunk": // documents signés et morceaux vérifiables
 			if !l.rpc.take(1) {
+				l.strikes.Add(1)
 				reply.H.Err = "trop de demandes"
 				_ = l.conn.Send(reply)
 				return
 			}
 		default:
+			l.strikes.Add(1) // appel réservé aux relais officiels
 			reply.H.Err = "refusé"
 			_ = l.conn.Send(reply)
 			return
@@ -795,6 +810,15 @@ func (m *mesh) serveRPC(l *link, f *wire.Frame) {
 		err = o.AuditResult(a.Peer, a.Root, a.OK)
 	case "report":
 		err = o.Report(a.Reporter, a.Peer, a.Root, a.Index)
+	case "load": // rapport de charge d'un relais officiel voisin : son identité = la liaison
+		lo, ok := o.(LoadOrigin)
+		if !ok || a.Load == nil {
+			err = errors.New("indisponible")
+			break
+		}
+		r := *a.Load
+		r.Relay = l.key
+		err = lo.Load(r)
 	default:
 		err = errors.New("appel inconnu")
 	}

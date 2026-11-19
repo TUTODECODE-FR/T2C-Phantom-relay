@@ -107,6 +107,7 @@ type Broker struct {
 // Stats : compteurs (sans aucune donnée identifiante).
 type Stats struct {
 	Peers, FwdBytes, OriginChunks, Audits, AuditFails atomic.Int64
+	RelayedBytes                                      atomic.Int64 // octets passés par le plafond global
 }
 
 func New(cfg Config, origin Origin) *Broker {
@@ -145,6 +146,7 @@ func newGlobalBucket(rate float64) *bucket {
 
 // takeGlobal : réserve n octets sur le plafond du VPS.
 func (b *Broker) takeGlobal(n int) bool {
+	b.stats.RelayedBytes.Add(int64(n))
 	if b.global == nil {
 		return true
 	}
