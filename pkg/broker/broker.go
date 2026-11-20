@@ -389,8 +389,18 @@ type obsoleteErr struct{ notice *trust.VersionNotice }
 func (e *obsoleteErr) Error() string { return wire.ErrObsolete }
 
 func (b *Broker) hostsList() (*trust.HostsList, error) {
-	_, v, err := loadDoc(&b.hosts, b.cfg.DocTTL, b.origin.Hosts, func(h *trust.HostsList) error { return h.Verify(b.cfg.RootKey) })
+	rl := b.rootList()
+	_, v, err := loadDoc(&b.hosts, b.cfg.DocTTL, b.origin.Hosts, func(h *trust.HostsList) error { return h.VerifyNotRevoked(b.cfg.RootKey, rl) })
 	return v, err
+}
+
+// rootList : liste racine du catalogue (clés de service révoquées), nil sans catalogue.
+func (b *Broker) rootList() *trust.RelayList {
+	_, cat, err := b.catalogDoc()
+	if err != nil || cat == nil {
+		return nil
+	}
+	return cat.Relays
 }
 
 func loadDoc[T any](c *cached[T], ttl time.Duration, fetch func() ([]byte, error), check func(*T) error) ([]byte, *T, error) {
@@ -474,7 +484,7 @@ func (b *Broker) announce(s *session, tickets []trust.Ticket) int {
 	accepted := map[string]struct{}{}
 	for i := range tickets {
 		t := &tickets[i]
-		if t.Peer != s.id || !t.Valid(now) || !live[t.Root] || t.Verify(b.cfg.RootKey) != nil {
+		if t.Peer != s.id || !t.Valid(now) || !live[t.Root] || t.VerifyNotRevoked(b.cfg.RootKey, cat.Relays) != nil {
 			continue
 		}
 		accepted[t.Root] = struct{}{}
