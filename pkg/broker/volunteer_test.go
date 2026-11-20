@@ -22,9 +22,9 @@ func testMesh(t *testing.T, minAge time.Duration) *mesh {
 
 func TestFamilies(t *testing.T) {
 	m := testMesh(t, -1)
-	a, b := m.familyOf("203.0.113.7:4000"), m.familyOf("203.0.113.200:5000")
-	c := m.familyOf("198.51.100.7:4000")
-	v6a, v6b := m.familyOf("[2001:db8:1:2::1]:1"), m.familyOf("[2001:db8:1:ffff::9]:1")
+	a, b := m.familyOf("203.0.113.7:4000", ""), m.familyOf("203.0.113.200:5000", "")
+	c := m.familyOf("198.51.100.7:4000", "")
+	v6a, v6b := m.familyOf("[2001:db8:1:2::1]:1", ""), m.familyOf("[2001:db8:1:ffff::9]:1", "")
 	if a != b || v6a != v6b {
 		t.Fatal("même /24 ou /48 : même famille attendue")
 	}
@@ -43,8 +43,8 @@ func TestVolunteerListAgeAndSignature(t *testing.T) {
 	hexOf := func(k ed25519.PublicKey) string { return hex.EncodeToString(k) }
 	m.links[hexOf(kOld)] = &link{key: hexOf(kOld), volunteer: true, exit: true, family: "f1"}
 	m.links[hexOf(kNew)] = &link{key: hexOf(kNew), volunteer: true, family: "f2"}
-	m.seen[hexOf(kOld)] = time.Now().Add(-2 * time.Hour)
-	m.seen[hexOf(kNew)] = time.Now()
+	m.sen.set(hexOf(kOld), time.Now().Add(-2*time.Hour))
+	m.sen.set(hexOf(kNew), time.Now())
 	raw, err := m.volunteerList()
 	if err != nil {
 		t.Fatal(err)

@@ -8,6 +8,26 @@
 //
 // Il ne lit aucun header d'IP et n'en journalise aucun : les pairs ne sont
 // connus que par leur clé publique aléatoire.
+//
+// Relais bénévole (serveur ou VPS d'un bénévole, jamais un relais officiel) :
+//
+//	t2c-relay -volunteer -official 'wss://…/v1/ws#k=<hex>,…' -root-pubkey <hex> \
+//	  [-public-url wss://mon-hôte:8443/v1/ws -listen :8443 -insecure-http] [-exit]
+//
+// Sans -public-url il reste caché (milieu de circuit, aucune écoute) ; avec,
+// il devient aussi relais d'ENTRÉE une fois l'adresse vérifiée par un officiel.
+//
+// Mises à jour signées (pkg/updater) : -auto-update on|notify|off. Défaut :
+// « on » pour un bénévole (installe la release signée par la clé de mise à
+// jour, garde <binaire>.old, redémarre), « notify » pour un officiel (tenu
+// par son administrateur : journal + <data-dir>/update-status.json). Le
+// dossier du binaire doit être modifiable par le service en mode « on ».
+//
+// Réseau de test sur une seule machine (infra/testnet du dépôt serveur) :
+// -allow-private-probe (sondes et liaisons vers 127.0.0.1) et
+// -min-volunteer-age < 24 h. Refusés dès qu'une adresse (écoute, origine,
+// relais amont ou officiels, adresse publique) n'est pas locale : ils ne
+// peuvent pas servir à sonder un réseau interne depuis un relais en service.
 package main
 
 import (
@@ -21,13 +41,17 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"t2c-relay/pkg/broker"
+	"t2c-relay/pkg/updater"
+	"t2c/pkg/buildinfo"
 	"t2c/pkg/peerid"
 	"t2c/pkg/trust"
 )
@@ -57,7 +81,35 @@ func main() {
 	insecure := flag.Bool("insecure-http", false, "HTTP clair, sans TLS : uniquement en écoute locale (derrière Tailscale Funnel, Cloudflare Tunnel ou en développement)")
 	acceptVol := flag.Bool("accept-volunteers", true, "accepter les relais bénévoles cachés des apps (milieu des circuits uniquement)")
 	volBits := flag.Int("volunteer-bits", broker.DefaultVolunteerBits, "preuve de travail exigée d'un relais bénévole")
+	volunteer := flag.Bool("volunteer", false, "relais BÉNÉVOLE : se relie aux relais officiels (-official), ne signe rien")
+	officialList := flag.String("official", "", "bénévole : relais officiels (wss://hôte/v1/ws#k=<clé hex>, séparés par des virgules)")
+	publicURL := flag.String("public-url", "", "bénévole : adresse publique ws(s)://hôte:port/v1/ws (relais d'entrée ; vue des membres qui s'y connectent)")
+	volExit := flag.Bool("exit", false, "bénévole : accepte aussi d'être sortie de circuit")
+	identityFile := flag.String("identity", "/etc/t2c/volunteer-identity.json", "bénévole : identité du relais (avec preuve de travail, créée si absente)")
+	flag.StringVar(&upd.mode, "auto-update", "", "mises à jour signées du relais : on, notify ou off (défaut : on pour -volunteer, notify pour un officiel)")
+	flag.DurationVar(&upd.every, "update-every", 30*time.Minute, "période de vérification des mises à jour")
+	flag.StringVar(&upd.dataDir, "data-dir", "", "état des mises à jour et (officiel) ancienneté des bénévoles (défaut : dossier de -key, ou de -identity pour un bénévole)")
+	flag.BoolVar(&upd.allowDev, "update-allow-dev", false, "une version « dev » accepte les mises à jour (tests uniquement)")
+	flag.BoolVar(&allowDevVersions, "allow-dev-versions", false, "accepter les versions « dev » malgré le minimum de l'avis de version (tests et développement uniquement)")
+	flag.BoolVar(&allowPrivateProbe, "allow-private-probe", false, "RÉSEAU DE TEST LOCAL uniquement : sonder et joindre des relais en 127.0.0.1 (refusé si une adresse n'est pas locale)")
+	minVolAge := flag.Duration("min-volunteer-age", 24*time.Hour, "officiel : ancienneté avant de proposer un bénévole aux membres (moins de 24 h : réseau de test local uniquement, avec -allow-private-probe)")
 	flag.Parse()
+	if allowPrivateProbe {
+		addrs := []string{*origin, *upstream, *publicURL}
+		addrs = append(addrs, strings.Split(*officialList, ",")...)
+		if err := localOnly(*listen, *volunteer && *publicURL == "", addrs); err != nil {
+			die(fmt.Errorf("-allow-private-probe : %w", err))
+		}
+	}
+	if *minVolAge < 24*time.Hour && !allowPrivateProbe {
+		die(fmt.Errorf("-min-volunteer-age inférieur à 24 h : réseau de test local uniquement (avec -allow-private-probe)"))
+	}
+
+	if *volunteer {
+		upd.defaults("on", *identityFile)
+		runVolunteer(*rootHex, *identityFile, *officialList, *publicURL, *listen, *volExit, *insecure, *certFile, *keyFile, *mintBits, *maxPeers, *maxMbps)
+		return
+	}
 
 	if _, err := os.Stat(*relayKeyFile); os.IsNotExist(err) {
 		if _, err := trust.GenerateKey(*relayKeyFile); err != nil {
@@ -73,6 +125,7 @@ func main() {
 		fmt.Println(relayPub)
 		return
 	}
+	upd.defaults("notify", *relayKeyFile)
 	if *origin == "" && *upstream == "" {
 		die(fmt.Errorf("-origin (accès direct à l'origine) ou -upstream (relais amont) obligatoire"))
 	}
@@ -94,7 +147,8 @@ func main() {
 
 	// journal sans aucune donnée de connexion (pas d'IP, pas de header)
 	logger := log.New(os.Stdout, "t2c-relay ", log.LstdFlags)
-	logger.Printf("clé publique du relais : %s", relayPub)
+	logger.Printf("clé publique du relais : %s (version %s)", relayPub, buildinfo.Version)
+	up := upd.start(rootKey, relayKey.Public().(ed25519.PublicKey), 0, logger)
 	b := broker.New(broker.Config{
 		RootKey:           rootKey,
 		MintBits:          *mintBits,
@@ -103,9 +157,11 @@ func main() {
 		GlobalBytesPerSec: *maxMbps * 1e6 / 8,
 		AuditEvery:        *auditEvery,
 		Logger:            logger,
+		AllowDevVersions:  allowDevVersions,
 	}, originFor(*origin, relayKey))
 	if err := b.EnableMesh(broker.MeshConfig{Key: relayKey, HasOrigin: *origin != "", Upstream: *upstream, Allow: allow,
-		AcceptVolunteers: *acceptVol, VolunteerBits: *volBits}); err != nil {
+		AcceptVolunteers: *acceptVol, VolunteerBits: *volBits, MinVolunteerAge: minAge(*minVolAge), AllowPrivateProbe: allowPrivateProbe,
+		DataDir: upd.dataDir}); err != nil { // ancienneté des bénévoles : seniority.json
 		die(err)
 	}
 	logger.Printf("entrée de fédération : <url publique>/v1/ws#k=%s", relayPub)
@@ -114,6 +170,7 @@ func main() {
 	defer stop()
 	go b.RunAuditor(ctx)
 	go b.RunMesh(ctx)
+	upd.run(ctx, up, b)
 
 	mux := http.NewServeMux()
 	mux.Handle("GET /v1/ws", b)
@@ -192,6 +249,148 @@ func main() {
 	if err != nil && err != http.ErrServerClosed {
 		die(err)
 	}
+}
+
+// runVolunteer : relais bénévole (caché, ou relais d'entrée avec -public-url).
+// allowDevVersions : -allow-dev-versions (voir broker.Config.AllowDevVersions).
+var allowDevVersions bool
+
+// allowPrivateProbe : -allow-private-probe (réseau de test local, voir localOnly).
+var allowPrivateProbe bool
+
+// minAge : 0 ne doit pas retomber sur le défaut du broker (24 h).
+func minAge(d time.Duration) time.Duration {
+	if d <= 0 {
+		return -1
+	}
+	return d
+}
+
+// localOnly : toutes les adresses sont locales (boucle locale) ; noListen =
+// relais caché, sans écoute.
+func localOnly(listen string, noListen bool, urls []string) error {
+	if !noListen && !loopbackAddr(listen) {
+		return fmt.Errorf("écoute %q non locale (127.0.0.1:port attendu)", listen)
+	}
+	for _, s := range urls {
+		if s = strings.TrimSpace(s); s == "" {
+			continue
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			return fmt.Errorf("adresse invalide %q", s)
+		}
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("adresse %q non locale", u.Host)
+		}
+	}
+	return nil
+}
+
+func runVolunteer(rootHex, identityFile, officialList, publicURL, listen string, exit, insecure bool, certFile, keyFile string, mintBits, maxPeers int, maxMbps float64) {
+	rootKey, err := trust.ParsePublicKey(rootHex)
+	if err != nil {
+		die(fmt.Errorf("-root-pubkey: %w", err))
+	}
+	var official []string
+	for _, s := range strings.Split(officialList, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			official = append(official, s)
+		}
+	}
+	if len(official) == 0 {
+		die(fmt.Errorf("-official obligatoire avec -volunteer"))
+	}
+	id, err := peerid.LoadOrCreate(identityFile, broker.DefaultVolunteerBits)
+	if err != nil {
+		die(err)
+	}
+	logger := log.New(os.Stdout, "t2c-relay ", log.LstdFlags)
+	logger.Printf("relais bénévole, clé %s (version %s)", hex.EncodeToString(id.Pub), buildinfo.Version)
+	// demandes au relais officiel plafonnées (10/s) : un morceau toutes les 150 ms
+	up := upd.start(rootKey, id.Pub, 150*time.Millisecond, logger)
+	b := broker.New(broker.Config{RootKey: rootKey, MintBits: mintBits, MaxPeers: maxPeers,
+		GlobalBytesPerSec: maxMbps * 1e6 / 8, Logger: logger, AllowDevVersions: allowDevVersions}, broker.NewMeshOrigin())
+	if err := b.EnableMesh(broker.MeshConfig{Key: id.Priv, Volunteer: true, VolunteerExit: exit, Mint: id.MintNonce,
+		MintBits: id.MintBits, Official: official, PublicURL: publicURL, AllowPrivateProbe: allowPrivateProbe}); err != nil {
+		die(err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go b.RunMesh(ctx)
+	upd.run(ctx, up, b)
+	if publicURL == "" {
+		logger.Printf("relais caché : aucune écoute, liaisons sortantes vers les relais officiels")
+		<-ctx.Done()
+		return
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /v1/ws", b)
+	mux.Handle("GET /v1/mesh", b.MeshHandler())
+	srv := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second,
+		MaxHeaderBytes: 16 << 10, ErrorLog: log.New(discard{}, "", 0)}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	go func() {
+		for ctx.Err() == nil {
+			logger.Printf("relais d'entrée %s : vérifié par un officiel = %v", publicURL, b.PublicVerified())
+			select {
+			case <-ctx.Done():
+			case <-time.After(10 * time.Minute):
+			}
+		}
+	}()
+	// ws:// en clair accepté : l'authenticité vient de la clé (poignée de main en
+	// oignon), le contenu des circuits est chiffré de bout en bout
+	if insecure || certFile == "" {
+		err = srv.ListenAndServe()
+	} else {
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		err = srv.ListenAndServeTLS(certFile, keyFile)
+	}
+	if err != nil && err != http.ErrServerClosed {
+		die(err)
+	}
+}
+
+// upd : options des mises à jour signées.
+var upd updOpts
+
+type updOpts struct {
+	mode, dataDir string
+	every         time.Duration
+	allowDev      bool
+}
+
+func (o *updOpts) defaults(mode, keyFile string) {
+	if o.mode == "" {
+		o.mode = mode
+	}
+	if o.dataDir == "" {
+		o.dataDir = filepath.Dir(keyFile)
+	}
+}
+
+// start : protection contre les plantages d'une mise à jour, AVANT d'écouter
+// (peut redémarrer sur l'ancien binaire).
+func (o *updOpts) start(root, relay ed25519.PublicKey, pace time.Duration, logger *log.Logger) *updater.Updater {
+	u, err := updater.New(updater.Config{RootKey: root, RelayKey: relay, Mode: o.mode, AllowDev: o.allowDev,
+		DataDir: o.dataDir, Every: o.every, Pace: pace, Logger: logger})
+	if err != nil {
+		die(err)
+	}
+	if err := u.Startup(); err != nil {
+		logger.Printf("mise à jour : %v", err)
+	}
+	return u
+}
+
+func (o *updOpts) run(ctx context.Context, u *updater.Updater, b *broker.Broker) {
+	u.SetSource(b, func() bool { return b.MeshLinks() > 0 })
+	go u.Run(ctx)
 }
 
 // originFor : accès direct à l'origine (Tailscale) ou via le relais amont.

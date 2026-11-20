@@ -26,6 +26,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"t2c/pkg/buildinfo"
 	"t2c/pkg/peerid"
 	"t2c/pkg/trust"
 	"t2c/pkg/wire"
@@ -47,6 +48,12 @@ type Config struct {
 	GlobalBytesPerSec float64       // plafond de débit relayé, tous pairs confondus (0 = illimité)
 	HelloTimeout      time.Duration // délai pour s'identifier après le défi
 	Logger            *log.Logger
+	// Version : version de ce relais, annoncée dans le hello mesh (défaut
+	// buildinfo.Version).
+	Version string
+	// AllowDevVersions : accepte les versions « dev » malgré le minimum de
+	// l'avis de version (relais de test et de développement uniquement).
+	AllowDevVersions bool
 }
 
 func (c *Config) defaults() {
@@ -80,6 +87,9 @@ func (c *Config) defaults() {
 	if c.Logger == nil {
 		c.Logger = log.Default()
 	}
+	if c.Version == "" {
+		c.Version = buildinfo.Version
+	}
 }
 
 type Broker struct {
@@ -98,9 +108,10 @@ type Broker struct {
 
 	upgrader websocket.Upgrader
 	pending  chan struct{}
-	mesh     *mesh     // fédération de relais (nil = relais seul)
-	circs    *circuits // circuits en oignon (entrée, milieu ou sortie)
-	global   *bucket   // nil = pas de plafond global
+	mesh     *mesh              // fédération de relais (nil = relais seul)
+	policy   trust.PolicyKeeper // dernière consigne valide (gardée si le catalogue n'en porte plus)
+	circs    *circuits          // circuits en oignon (entrée, milieu ou sortie)
+	global   *bucket            // nil = pas de plafond global
 	stats    Stats
 }
 
@@ -189,6 +200,15 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c := wire.NewConn(ws)
 	s, err := b.handshake(c)
 	release()
+	var obs *obsoleteErr
+	if errors.As(err, &obs) {
+		// motif distinct : l'application s'arrête d'insister et affiche la page
+		// de mise à jour de l'avis signé (joint, vérifié par l'application)
+		data, _ := json.Marshal(obs.notice)
+		_ = c.Send(&wire.Frame{T: wire.TError, H: wire.Header{Err: wire.ErrObsolete}, Data: data})
+		_ = c.Close()
+		return
+	}
 	if err != nil {
 		// motif volontairement générique : rien à apprendre pour un attaquant
 		_ = c.Send(&wire.Frame{T: wire.TError, H: wire.Header{Err: "identification refusée"}})
@@ -254,6 +274,12 @@ func (b *Broker) handshake(c *wire.Conn) (*session, error) {
 	id := peerid.IDFromPub(pub)
 	if b.isBanned(id) {
 		return nil, errors.New("identité bannie")
+	}
+	if m := b.mesh; m != nil && m.cfg.Volunteer && !m.entryOpen() {
+		return nil, errors.New("relais d'entrée bénévole suspendu par les consignes")
+	}
+	if v := b.Versions(); v.Refuses(h.Version, b.cfg.AllowDevVersions) {
+		return nil, &obsoleteErr{notice: v}
 	}
 	s := &session{
 		b: b, id: id, pub: pub, noisePub: h.NoisePub, noiseSig: h.NoiseSig, conn: c,
@@ -347,6 +373,20 @@ type cached[T any] struct {
 func (b *Broker) catalogDoc() ([]byte, *trust.Catalog, error) {
 	return loadDoc(&b.catalog, b.cfg.DocTTL, b.origin.Catalog, func(c *trust.Catalog) error { return c.Verify(b.cfg.RootKey) })
 }
+
+// Versions : avis de version signé par la racine (nil si aucun).
+func (b *Broker) Versions() *trust.VersionNotice {
+	_, cat, err := b.catalogDoc()
+	if err != nil || cat == nil {
+		return nil
+	}
+	return cat.Versions
+}
+
+// obsoleteErr : version sous le minimum de l'avis (voir trust.VersionNotice.Refuses).
+type obsoleteErr struct{ notice *trust.VersionNotice }
+
+func (e *obsoleteErr) Error() string { return wire.ErrObsolete }
 
 func (b *Broker) hostsList() (*trust.HostsList, error) {
 	_, v, err := loadDoc(&b.hosts, b.cfg.DocTTL, b.origin.Hosts, func(h *trust.HostsList) error { return h.Verify(b.cfg.RootKey) })

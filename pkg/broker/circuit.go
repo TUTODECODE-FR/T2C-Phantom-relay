@@ -58,6 +58,8 @@ type circuit struct {
 	sendMu sync.Mutex
 	// padded : le client enveloppe ses cellules à taille fixe ; on fait de même.
 	padded atomic.Bool
+	// extending : connexion à la demande vers le saut suivant en cours.
+	extending bool
 }
 
 type circuits struct {
@@ -133,6 +135,11 @@ func (b *Broker) onCircuitFrame(from endpoint, f *wire.Frame) {
 
 func (b *Broker) createCircuit(from endpoint, f *wire.Frame) {
 	cs := b.circs
+	if l, ok := from.(*link); ok && !b.mesh.cfg.Volunteer && b.mesh.volunteerRefused(l) {
+		// officiel : urgence ou bénévole exclu, aucun circuit venant de lui
+		_ = from.sendFrame(&wire.Frame{T: wire.TCircDestroy, H: wire.Header{Circ: f.H.Circ}})
+		return
+	}
 	cs.mu.Lock()
 	limit := maxCircuits
 	if b.mesh.cfg.MaxCircuits > 0 {
@@ -261,20 +268,35 @@ func (c *circuit) process(p []byte) {
 			b.destroyCircuit(c, nil)
 			return
 		}
-		next := b.mesh.linkByKey(hex.EncodeToString(p[1:33]))
-		cs.mu.Lock()
-		busy := c.next != nil || c.pseudo != ""
-		cs.mu.Unlock()
-		if next == nil || busy {
+		key := hex.EncodeToString(p[1:33])
+		next := b.mesh.linkByKey(key)
+		if b.mesh.volunteerRefused(next) { // consignes : urgence ou bénévole exclu
 			b.destroyCircuit(c, nil)
 			return
 		}
-		id := randID()
+		// bénévole PUBLIC seulement : le saut suivant peut être un bénévole public
+		// pas encore relié (connexion à la demande). Un relais CACHÉ (app d'un
+		// membre, sans adresse publique) ne se connecte JAMAIS de lui-même à un
+		// bénévole : ce serait lui révéler l'adresse IP du membre et la clé
+		// stable de son relais ; il ne prolonge que vers ses liaisons ouvertes
+		// (relais officiels).
+		later := next == nil && b.mesh.cfg.Volunteer && b.mesh.cfg.PublicURL != "" && key != b.mesh.self
 		cs.mu.Lock()
-		c.next, c.nextID = next, id
-		cs.byNext[ckey(next.endpointKey(), id)] = c
+		busy := c.next != nil || c.pseudo != "" || c.extending
+		if !busy && later {
+			c.extending = true
+		}
 		cs.mu.Unlock()
-		_ = next.sendFrame(&wire.Frame{T: wire.TCircCreate, H: wire.Header{Circ: id}, Data: p[33:65]})
+		switch {
+		case busy || next == nil && !later:
+			b.destroyCircuit(c, nil)
+		case later:
+			if !b.extendLater(c, key, append([]byte(nil), p[33:65]...)) {
+				b.destroyCircuit(c, nil)
+			}
+		default:
+			b.extendTo(c, next, p[33:65])
+		}
 
 	case onion.CmdBegin:
 		if b.mesh.cfg.Volunteer && !b.mesh.cfg.VolunteerExit { // bénévole qui refuse d'être sortie
@@ -311,6 +333,25 @@ func (c *circuit) process(p []byte) {
 	default:
 		b.destroyCircuit(c, nil)
 	}
+}
+
+// extendTo : le circuit c se prolonge par next (faux s'il a été fermé entre-temps).
+func (b *Broker) extendTo(c *circuit, next *link, hs []byte) bool {
+	cs := b.circs
+	id := randID()
+	cs.mu.Lock()
+	if cs.byPrev[ckey(c.prev.endpointKey(), c.prevID)] != c || c.next != nil {
+		cs.mu.Unlock()
+		return false
+	}
+	c.next, c.nextID, c.extending = next, id, false
+	cs.byNext[ckey(next.endpointKey(), id)] = c
+	cs.mu.Unlock()
+	if next.peer {
+		next.lastUse.Store(time.Now().UnixNano())
+	}
+	_ = next.sendFrame(&wire.Frame{T: wire.TCircCreate, H: wire.Header{Circ: id}, Data: hs})
+	return true
 }
 
 // validPseudo : même forme qu'une identité (32 caractères base32 minuscules).

@@ -60,6 +60,12 @@ func (b *Broker) readLoop(s *session) {
 			s.errorf(f.H.Q, "trop de messages")
 			continue
 		}
+		// relais d'entrée bénévole : annuaire signé et circuits seulement
+		// (ni hébergement, ni échanges directs, ni appels à l'origine)
+		if b.mesh != nil && b.mesh.cfg.Volunteer && !volunteerSessionFrame(f) {
+			s.errorf(f.H.Q, "indisponible")
+			continue
+		}
 		switch f.T {
 		case wire.TAnnounce:
 			n := b.announce(s, f.H.Tickets)
@@ -163,8 +169,14 @@ func (b *Broker) handleGet(s *session, f *wire.Frame) {
 func (b *Broker) getDoc(kind, root string, index int) ([]byte, error) {
 	switch kind {
 	case wire.KindVolunteers:
-		if b.mesh == nil || b.mesh.cfg.Volunteer {
+		switch {
+		case b.mesh == nil:
 			return nil, errors.New("indisponible")
+		case b.mesh.cfg.Volunteer: // bénévole public : annuaire d'un officiel, tel quel
+			if b.mesh.cfg.PublicURL == "" {
+				return nil, errors.New("indisponible")
+			}
+			return b.mesh.directory()
 		}
 		return b.mesh.volunteerList()
 	case wire.KindCatalog:
