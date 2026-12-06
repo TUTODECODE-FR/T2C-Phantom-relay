@@ -277,12 +277,16 @@ func (bn *bench) dial(entry int) (*peerclient.Client, error) {
 }
 
 // checkCircuit : active circuit, entered through relay entry, 2 or 3 distinct
-// official relays, none of them stopped.
+// official relays, none of them stopped, every hop keyed by the hybrid
+// post-quantum handshake (X25519 + ML-KEM-1024).
 func (bn *bench) checkCircuit(c *peerclient.Client, entry int) {
 	bn.t.Helper()
 	keys := c.CircuitKeys()
 	if !c.Anonymous() || len(keys) < 2 || len(keys) > 3 || c.CircuitHops() != len(keys) {
 		bn.t.Fatalf("circuit anonyme attendu : %d sauts, actif=%v", len(keys), c.Anonymous())
+	}
+	if n := c.CircuitPostQuantumHops(); n != len(keys) {
+		bn.t.Fatalf("circuit non post-quantique : %d sauts hybrides sur %d", n, len(keys))
 	}
 	if !keys[0].Equal(bn.relays[entry].pub) {
 		bn.t.Fatal("le circuit n'entre pas par le relais de connexion")
