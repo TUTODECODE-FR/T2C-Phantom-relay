@@ -36,6 +36,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -183,6 +184,8 @@ func main() {
 		// liaisons de relais cachés via un réseau privé déjà chiffré (Tailscale)
 		mm := http.NewServeMux()
 		mm.Handle("GET /v1/mesh", b.MeshHandler())
+		// état de santé : seulement sur ce réseau privé, jamais sur l'écoute publique
+		mm.HandleFunc("GET /v1/health", healthHandler(b))
 		ms := &http.Server{Addr: *meshListen, Handler: mm, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(discard{}, "", 0)}
 		go func() {
 			<-ctx.Done()
@@ -420,3 +423,17 @@ func loopbackAddr(addr string) bool {
 type discard struct{}
 
 func (discard) Write(p []byte) (int, error) { return len(p), nil }
+
+// healthHandler : état de santé agrégé en JSON (503 si un problème est détecté,
+// pour une sonde de supervision).
+func healthHandler(b *broker.Broker) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		h := b.Health(time.Now())
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		if !h.Healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		_ = json.NewEncoder(w).Encode(h)
+	}
+}
