@@ -93,6 +93,9 @@ type Updater struct {
 type state struct {
 	Installed string   `json:"installed,omitempty"`
 	Bad       []string `json:"bad,omitempty"` // versions qui ont planté : jamais retentées
+	// Revoked : clés de mise à jour révoquées par la racine, déjà vues. Gardées
+	// même si un catalogue plus ancien (cache) ne les liste plus.
+	Revoked []string `json:"revoked,omitempty"`
 }
 
 type pending struct {
@@ -303,6 +306,9 @@ func (u *Updater) Check() (string, error) {
 		return None, err
 	}
 	if err := rel.Verify(u.cfg.RootKey, time.Now()); err != nil {
+		return None, err
+	}
+	if err := u.checkRevoked(rel); err != nil {
 		return None, err
 	}
 	bin, ok := rel.Binaries[u.cfg.Platform]
