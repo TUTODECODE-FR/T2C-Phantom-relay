@@ -237,7 +237,7 @@ func (c *circuit) replyFrame(f *wire.Frame) {
 	// morceau de site vers un client qui bourre ses cellules : parfois une
 	// cellule leurre de même taille, en décalé, pour que le volume reçu ne
 	// trahisse pas la taille de ce qui est téléchargé
-	if f.T == wire.TData && c.padded.Load() && mrand.IntN(decoyEvery) == 0 {
+	if f.T == wire.TData && c.padded.Load() && srand.IntN(decoyEvery) == 0 {
 		d := decoyLike(1 + len(enc))
 		go func() {
 			jitter(50*time.Millisecond, 800*time.Millisecond)
@@ -260,7 +260,7 @@ func decoyLike(n int) []byte {
 	class := len(real)
 	// entre la moitié et la totalité de la classe : toujours au-dessus de la
 	// classe inférieure (au plus 1/8 de celle-ci), donc même taille finale
-	l := class - 5 - mrand.IntN(class/2)
+	l := class - 5 - srand.IntN(class/2)
 	if l < 1 {
 		l = 1
 	}
