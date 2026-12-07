@@ -1,0 +1,51 @@
+name: Sécurité (govulncheck + semgrep)
+
+on:
+  pull_request:
+    branches: [ "main" ]
+  push:
+    branches: [ "main" ]
+  schedule:
+    - cron: '0 6 * * 1'
+
+# jeton en lecture seule
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck (failles connues réellement atteignables)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    # go.mod : replace t2c => ../T2C-Phantom
+    - name: Dépôt client (cloné à côté, comme en local)
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+        repository: TUTODECODE-FR/T2C-Phantom
+        path: .t2c-client
+    - name: Client à côté du dépôt
+      run: mv .t2c-client ../T2C-Phantom
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version-file: go.mod
+    - name: govulncheck
+      run: |
+        go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+        "$(go env GOPATH)/bin/govulncheck" ./...
+
+  semgrep:
+    name: semgrep (règles Go + secrets, sans télémétrie)
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    - name: semgrep
+      run: |
+        python3 -m pip install --quiet semgrep==1.188.0
+        # --metrics=off : aucun envoi à Semgrep ; faux positifs annotés « nosemgrep » avec la raison
+        semgrep scan --metrics=off --config p/golang --config p/secrets --error .

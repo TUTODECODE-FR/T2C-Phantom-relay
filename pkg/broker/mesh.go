@@ -22,7 +22,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -265,6 +264,7 @@ func (b *Broker) MeshHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// nosemgrep: websocket-missing-origin-check -- CheckOrigin refuse toute requête portant un en-tête Origin (navigateur)
 		ws, err := m.upgr.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -1124,7 +1124,7 @@ func (m *mesh) volunteerList() ([]byte, error) {
 	}
 	m.mu.RUnlock()
 	if len(es) > trust.MaxVolunteerList { // échantillon au hasard
-		mrand.Shuffle(len(es), func(i, j int) { es[i], es[j] = es[j], es[i] })
+		srand.Shuffle(len(es), func(i, j int) { es[i], es[j] = es[j], es[i] })
 		es = es[:trust.MaxVolunteerList]
 	}
 	v := trust.VolunteerList{Relay: m.self, Issued: now.Unix(), Volunteers: es}

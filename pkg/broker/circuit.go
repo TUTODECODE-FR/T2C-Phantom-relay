@@ -16,7 +16,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	mrand "math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -240,7 +239,7 @@ func (c *circuit) replyFrame(f *wire.Frame) {
 // jitter : délai aléatoire avant d'agir, pour casser la corrélation des temps
 // entre ce qui entre dans le circuit et ce qui en sort.
 func jitter(min, max time.Duration) {
-	time.Sleep(min + time.Duration(mrand.Int64N(int64(max-min)+1)))
+	time.Sleep(min + time.Duration(srand.Int64N(int64(max-min)+1)))
 }
 
 // process : commande destinée à ce relais (dernier saut actuel du circuit).
@@ -259,7 +258,7 @@ func (c *circuit) process(p []byte) {
 	switch p[0] {
 	case onion.CmdDrop:
 		// cellule leurre : parfois une réponse leurre, pour brouiller aussi le sens retour
-		if mrand.IntN(3) == 0 {
+		if srand.IntN(3) == 0 {
 			go func() {
 				jitter(20*time.Millisecond, 400*time.Millisecond)
 				c.reply([]byte{onion.CmdDrop})

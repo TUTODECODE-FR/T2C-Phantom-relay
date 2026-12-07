@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	mrand "math/rand/v2"
 	"net/http"
 	"slices"
 	"sort"
@@ -197,6 +196,7 @@ func (b *Broker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "plein\n", http.StatusServiceUnavailable)
 		return
 	}
+	// nosemgrep: websocket-missing-origin-check -- CheckOrigin refuse toute requête portant un en-tête Origin (navigateur)
 	ws, err := b.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
@@ -548,7 +548,7 @@ func (b *Broker) find(requester, root string) []wire.HostInfo {
 	b.mu.RUnlock()
 	// meilleurs scores d'abord ; à score égal, ordre aléatoire (répartit la charge)
 	rank := func(hs []wire.HostInfo) {
-		mrand.Shuffle(len(hs), func(i, j int) { hs[i], hs[j] = hs[j], hs[i] })
+		srand.Shuffle(len(hs), func(i, j int) { hs[i], hs[j] = hs[j], hs[i] })
 		sort.SliceStable(hs, func(i, j int) bool { return hs[i].Score > hs[j].Score })
 	}
 	rank(out)
@@ -629,13 +629,13 @@ func (b *Broker) RunAuditor(ctx context.Context) {
 		if len(list) == 0 {
 			continue
 		}
-		pick := list[mrand.IntN(len(list))]
+		pick := list[srand.IntN(len(list))]
 		m, err := b.manifest(pick[1])
 		if err != nil {
 			continue
 		}
 		actx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		ok, err := b.Audit(actx, pick[0], pick[1], mrand.IntN(len(m.Chunks)))
+		ok, err := b.Audit(actx, pick[0], pick[1], srand.IntN(len(m.Chunks)))
 		cancel()
 		if err == nil && !ok {
 			b.removeHost(pick[0], pick[1])
