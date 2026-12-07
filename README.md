@@ -45,7 +45,7 @@ git clone https://github.com/TUTODECODE-FR/T2C-Phantom-relay.git
 cd T2C-Phantom-relay && go build ./cmd/t2c-relay
 ```
 
-Licence : [AGPL-3.0-or-later](LICENSE).
+Licence : GNU AGPL v3, voir [LICENSE](LICENSE).
 
 ---
 
