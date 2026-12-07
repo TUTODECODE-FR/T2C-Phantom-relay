@@ -191,10 +191,16 @@ func main() {
 			<-ctx.Done()
 			_ = ms.Close()
 		}()
+		// Bind before going on: a relay without federation cannot build circuits,
+		// so fail loudly and let systemd restart it instead of running half-broken.
+		ln, err := net.Listen("tcp", *meshListen)
+		if err != nil {
+			die(fmt.Errorf("écoute fédération sur %s: %w", *meshListen, err))
+		}
 		go func() {
 			logger.Printf("fédération (relais cachés) sur %s", *meshListen)
-			if err := ms.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				logger.Printf("écoute fédération: %v", err)
+			if err := ms.Serve(ln); err != nil && err != http.ErrServerClosed {
+				die(fmt.Errorf("écoute fédération: %w", err))
 			}
 		}()
 	}

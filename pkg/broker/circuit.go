@@ -102,8 +102,8 @@ func (b *Broker) onCircuitFrame(from endpoint, f *wire.Frame) {
 			cs.mu.Lock()
 			c := cs.byNext[ckey(l.endpointKey(), f.H.Circ)]
 			cs.mu.Unlock()
-			if c != nil {
-				c.reply(append([]byte{onion.CmdExtended}, f.Data...))
+			if c != nil { // classical reply, plus the hybrid tail if the next hop sent one
+				c.reply(append(append([]byte{onion.CmdExtended}, f.Data...), f.H.Onion...))
 			}
 		}
 	case wire.TCircCell:
@@ -151,7 +151,8 @@ func (b *Broker) createCircuit(from endpoint, f *wire.Frame) {
 		return
 	}
 	cs.mu.Unlock()
-	reply, hop, err := onion.Respond(b.mesh.cfg.Key, f.Data)
+	// classical X in Data, hybrid post-quantum tail (if any) in the header
+	reply, hop, err := onion.Respond(b.mesh.cfg.Key, append(append([]byte(nil), f.Data...), f.H.Onion...))
 	if err != nil {
 		_ = from.sendFrame(&wire.Frame{T: wire.TCircDestroy, H: wire.Header{Circ: f.H.Circ}})
 		return
@@ -169,7 +170,7 @@ func (b *Broker) createCircuit(from endpoint, f *wire.Frame) {
 	cs.mu.Unlock()
 	b.stats.Circuits.Add(1)
 	b.stats.LastCircuit.Store(time.Now().Unix())
-	_ = from.sendFrame(&wire.Frame{T: wire.TCircCreated, H: wire.Header{Circ: f.H.Circ}, Data: reply})
+	_ = from.sendFrame(&wire.Frame{T: wire.TCircCreated, H: wire.Header{Circ: f.H.Circ, Onion: reply[onion.ReplyLen:]}, Data: reply[:onion.ReplyLen]})
 }
 
 func isSession(e endpoint) bool { _, ok := e.(*session); return ok }
@@ -266,7 +267,8 @@ func (c *circuit) process(p []byte) {
 		}
 
 	case onion.CmdExtend:
-		if len(p) != 65 {
+		// [key 32][handshake]: classical (X) or hybrid post-quantum message
+		if len(p) != 33+onion.MsgLen && len(p) != 33+onion.HybridMsgLen {
 			b.destroyCircuit(c, nil)
 			return
 		}
@@ -293,11 +295,11 @@ func (c *circuit) process(p []byte) {
 		case busy || next == nil && !later:
 			b.destroyCircuit(c, nil)
 		case later:
-			if !b.extendLater(c, key, append([]byte(nil), p[33:65]...)) {
+			if !b.extendLater(c, key, append([]byte(nil), p[33:]...)) {
 				b.destroyCircuit(c, nil)
 			}
 		default:
-			b.extendTo(c, next, p[33:65])
+			b.extendTo(c, next, p[33:])
 		}
 
 	case onion.CmdBegin:
@@ -352,7 +354,8 @@ func (b *Broker) extendTo(c *circuit, next *link, hs []byte) bool {
 	if next.peer {
 		next.lastUse.Store(time.Now().UnixNano())
 	}
-	_ = next.sendFrame(&wire.Frame{T: wire.TCircCreate, H: wire.Header{Circ: id}, Data: hs})
+	// deployed relays read only the classical X in Data and ignore the hybrid tail
+	_ = next.sendFrame(&wire.Frame{T: wire.TCircCreate, H: wire.Header{Circ: id, Onion: hs[onion.MsgLen:]}, Data: hs[:onion.MsgLen]})
 	return true
 }
 
