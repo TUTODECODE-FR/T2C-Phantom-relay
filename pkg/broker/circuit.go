@@ -232,6 +232,39 @@ func (c *circuit) replyFrame(f *wire.Frame) {
 		return
 	}
 	c.reply(append([]byte{onion.CmdFrame}, enc...))
+	// morceau de site vers un client qui bourre ses cellules : parfois une
+	// cellule leurre de même taille, en décalé, pour que le volume reçu ne
+	// trahisse pas la taille de ce qui est téléchargé
+	if f.T == wire.TData && c.padded.Load() && mrand.IntN(decoyEvery) == 0 {
+		d := decoyLike(1 + len(enc))
+		go func() {
+			jitter(50*time.Millisecond, 800*time.Millisecond)
+			c.reply(d)
+		}()
+	}
+}
+
+// decoyEvery : une cellule leurre descendante pour decoyEvery morceaux envoyés.
+const decoyEvery = 4
+
+// decoyLike : cellule leurre (CmdDrop, ignorée par le client) qui, une fois
+// enveloppée par onion.Pad, a la même taille que la commande réelle de n
+// octets : aucune taille de cellule propre aux leurres.
+func decoyLike(n int) []byte {
+	real, ok := onion.Pad(make([]byte, n))
+	if !ok {
+		return []byte{onion.CmdDrop}
+	}
+	class := len(real)
+	// entre la moitié et la totalité de la classe : toujours au-dessus de la
+	// classe inférieure (au plus 1/8 de celle-ci), donc même taille finale
+	l := class - 5 - mrand.IntN(class/2)
+	if l < 1 {
+		l = 1
+	}
+	d := make([]byte, l)
+	d[0] = onion.CmdDrop
+	return d
 }
 
 // jitter : délai aléatoire avant d'agir, pour casser la corrélation des temps
