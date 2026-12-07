@@ -67,3 +67,7 @@ func (b *Broker) FetchSite(root string, w io.Writer, pace time.Duration) (*trust
 	}
 	return m, nil
 }
+
+// RevocationList : liste racine du catalogue vérifié (clés révoquées), nil
+// sans catalogue. Permet à l'updater de mémoriser les révocations.
+func (b *Broker) RevocationList() *trust.RelayList { return b.rootList() }
