@@ -167,6 +167,8 @@ func (b *Broker) createCircuit(from endpoint, f *wire.Frame) {
 	cs.byPrev[k] = c
 	cs.perPeer[from.endpointKey()]++
 	cs.mu.Unlock()
+	b.stats.Circuits.Add(1)
+	b.stats.LastCircuit.Store(time.Now().Unix())
 	_ = from.sendFrame(&wire.Frame{T: wire.TCircCreated, H: wire.Header{Circ: f.H.Circ}, Data: reply})
 }
 

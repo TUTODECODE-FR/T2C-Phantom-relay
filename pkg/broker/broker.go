@@ -113,17 +113,21 @@ type Broker struct {
 	circs    *circuits          // circuits en oignon (entrée, milieu ou sortie)
 	global   *bucket            // nil = pas de plafond global
 	stats    Stats
+	started  time.Time
 }
 
 // Stats : compteurs (sans aucune donnée identifiante).
 type Stats struct {
 	Peers, FwdBytes, OriginChunks, Audits, AuditFails atomic.Int64
 	RelayedBytes                                      atomic.Int64 // octets passés par le plafond global
+	Circuits                                          atomic.Int64 // circuits créés depuis le démarrage
+	LastCircuit                                       atomic.Int64 // dernier circuit créé (Unix), 0 = aucun
 }
 
 func New(cfg Config, origin Origin) *Broker {
 	cfg.defaults()
 	b := &Broker{
+		started: time.Now(),
 		cfg:     cfg,
 		origin:  origin,
 		peers:   map[string]*session{},
