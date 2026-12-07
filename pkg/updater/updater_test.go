@@ -21,10 +21,13 @@ import (
 
 type fakeSource struct {
 	rel  *trust.RelayRelease
+	revs *trust.RelayList // liste racine (révocations), nil si aucune
 	site *trust.SiteEntry
 	m    *trust.Manifest
 	blob []byte
 }
+
+func (f *fakeSource) RevocationList() *trust.RelayList { return f.revs }
 
 func (f *fakeSource) RelayRelease() (*trust.RelayRelease, *trust.SiteEntry, error) {
 	return f.rel, f.site, nil
