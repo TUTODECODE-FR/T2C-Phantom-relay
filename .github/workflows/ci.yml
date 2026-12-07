@@ -1,0 +1,53 @@
+name: CI (Go)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+# jeton en lecture seule par défaut
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+    # go.mod : replace t2c => ../T2C-Phantom (dépôt client cloné à côté, comme en local)
+    - name: Dépôt client (cloné à côté, comme en local)
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+        repository: TUTODECODE-FR/T2C-Phantom
+        path: .t2c-client
+    - name: Client à côté du dépôt
+      shell: bash
+      run: mv .t2c-client ../T2C-Phantom
+
+    - name: Set up Go
+      uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version-file: go.mod
+
+    - name: Verify dependencies
+      run: |
+        # nos dépôts locaux (remplacés par un dossier voisin) n'ont pas d'archive à vérifier
+        out=$(go mod verify 2>&1) || true
+        rest=$(printf '%s\n' "$out" | grep -v -E '^t2c(-relay)? v0\.0\.0: missing ziphash' | grep -v '^all modules verified$' | grep . || true)
+        [ -z "$rest" ] || { printf '%s\n' "$rest"; exit 1; }
+
+    - name: Build
+      run: go build -v ./...
+
+    - name: Vet
+      run: go vet ./...
+
+    # inclut le banc de test réseau (internal/banc) : origine, relais fédérés
+    # et membres anonymes en local, clés de test uniquement
+    - name: Test
+      run: go test -race ./...
