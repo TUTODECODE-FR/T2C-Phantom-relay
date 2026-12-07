@@ -22,7 +22,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	mrand "math/rand/v2"
 	"net"
 	"net/url"
 	"strings"
@@ -289,7 +288,7 @@ func (m *mesh) refreshDir() {
 	if len(off) == 0 {
 		return
 	}
-	l := off[mrand.IntN(len(off))]
+	l := off[srand.IntN(len(off))]
 	raw, err := m.callLink(l, rpcVolunteers, rpcArgs{})
 	if err != nil {
 		return
