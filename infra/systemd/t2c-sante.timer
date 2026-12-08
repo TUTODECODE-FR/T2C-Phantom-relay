@@ -1,0 +1,12 @@
+# Lance t2c-sante.service toutes les 5 minutes.
+#   /etc/systemd/system/t2c-sante.timer
+[Unit]
+Description=T2C : sonde de santé du relais toutes les 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
