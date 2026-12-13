@@ -133,6 +133,7 @@ func New(cfg Config, origin Origin) *Broker {
 		index:   map[string]map[string]struct{}{},
 		banned:  map[string]time.Time{},
 		chunks:  newLRU(cfg.CacheBytes),
+		global:  newGlobalBucket(cfg.GlobalBytesPerSec), // -max-mbps : plafond du VPS (nil = illimité)
 		pending: make(chan struct{}, cfg.MaxPending),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize: 32 << 10, WriteBufferSize: 32 << 10,

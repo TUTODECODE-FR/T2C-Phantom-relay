@@ -15,7 +15,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,8 +81,6 @@ func randID() uint64 {
 	_, _ = rand.Read(b[:])
 	return binary.BigEndian.Uint64(b[:]) | 1
 }
-
-var errNoMesh = errors.New("circuits: relais hors fédération")
 
 // --- entrées --------------------------------------------------------------
 
