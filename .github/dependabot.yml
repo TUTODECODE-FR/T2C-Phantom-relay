@@ -6,6 +6,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # init et analyze de CodeQL doivent avoir la même version : une seule PR
+    groups:
+      codeql:
+        patterns: [ "github/codeql-action*" ]
   - package-ecosystem: gomod
     directory: /
     schedule:
