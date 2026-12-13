@@ -92,6 +92,10 @@ type bench struct {
 	list     *trust.RelayList
 	relays   []*relay
 	chunks   atomic.Int64 // chunks served by the origin
+	// attaques simulées côté origine (compromise ou chemin relais → origine piégé)
+	corruptChunks atomic.Bool // morceaux falsifiés
+	forgeManifest atomic.Bool // manifeste signé par une autre clé que la racine
+	forgedRaw     []byte
 }
 
 // newBench : test root key, signed catalog with one tiny site, n official
@@ -118,6 +122,7 @@ func newBench(t *testing.T, n int) *bench {
 			t.Fatal(err)
 		}
 		r := &relay{priv: priv, pub: pub, ln: &trackListener{Listener: ln}}
+		// nosemgrep: detect-insecure-websocket -- banc local sur 127.0.0.1, jamais sur le réseau
 		r.wsURL = "ws://" + ln.Addr().String() + "/v1/ws"
 		bn.relays = append(bn.relays, r)
 		entries = append(entries, r.wsURL+"#k="+hex.EncodeToString(pub))
@@ -145,6 +150,12 @@ func newBench(t *testing.T, n int) *bench {
 		t.Fatal(err)
 	}
 	manRaw, _ := json.Marshal(bn.manifest)
+	_, otherPriv, _ := ed25519.GenerateKey(nil)
+	forged := *bn.manifest
+	if err := forged.Sign(otherPriv); err != nil {
+		t.Fatal(err)
+	}
+	bn.forgedRaw, _ = json.Marshal(&forged)
 	cat := &trust.Catalog{Version: 1, Issued: now, Sites: []trust.SiteEntry{{
 		ID: siteID, Alias: siteID, Title: "Banc de test", Root: bn.manifest.Root, Size: bn.manifest.Size,
 	}}}
@@ -172,6 +183,10 @@ func newBench(t *testing.T, n int) *bench {
 			http.NotFound(w, r)
 			return
 		}
+		if bn.forgeManifest.Load() {
+			_, _ = w.Write(bn.forgedRaw)
+			return
+		}
 		_, _ = w.Write(manRaw)
 	}))
 	om.HandleFunc("GET /v1/chunk/{root}/{i}", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +197,11 @@ func newBench(t *testing.T, n int) *bench {
 		}
 		bn.chunks.Add(1)
 		end := min(len(bn.site), (i+1)*trust.ChunkSize)
-		_, _ = w.Write(bn.site[i*trust.ChunkSize : end])
+		chunk := bytes.Clone(bn.site[i*trust.ChunkSize : end])
+		if bn.corruptChunks.Load() {
+			chunk[len(chunk)/2] ^= 0xff
+		}
+		_, _ = w.Write(chunk)
 	}))
 	origin := httptest.NewServer(om)
 	t.Cleanup(origin.Close)
@@ -487,4 +506,97 @@ func TestBancFailClosed(t *testing.T) {
 
 func hasKey(keys []ed25519.PublicKey, k ed25519.PublicKey) bool {
 	return slices.ContainsFunc(keys, func(x ed25519.PublicKey) bool { return x.Equal(k) })
+}
+
+// Scénario 5 (attaque) : l'adresse d'un relais est détournée (DNS piraté,
+// Wi-Fi piégé) vers un autre relais. Le membre attend la clé du relais
+// annoncé : la connexion est refusée au lieu de passer par l'imposteur.
+func TestBancFauxRelaisEntree(t *testing.T) {
+	bn := newBench(t, 3)
+	id, err := peerid.New(testBits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c, err := peerclient.Dial(ctx, bn.relays[1].wsURL, id, peerclient.Options{
+		RootKey: bn.rootPub, Anonymous: true, EntryKey: bn.relays[0].pub, Relays: bn.relayKeys(),
+	})
+	if err == nil {
+		_ = c.Close()
+		t.Fatal("connexion acceptée par un relais qui n'a pas la clé attendue")
+	}
+}
+
+// Scénarios 6-7 (attaque) : origine compromise ou chemin relais → origine
+// piégé. Un morceau falsifié ou un manifeste qui n'est pas signé par la
+// racine n'arrive jamais au membre : la demande échoue.
+func TestBancOrigineCompromise(t *testing.T) {
+	for nom, piege := range map[string]func(*bench){
+		"morceau falsifié": func(bn *bench) { bn.corruptChunks.Store(true) },
+		"manifeste forgé":  func(bn *bench) { bn.forgeManifest.Store(true) },
+	} {
+		t.Run(nom, func(t *testing.T) {
+			bn := newBench(t, 3)
+			piege(bn)
+			c, err := bn.dial(0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			data, _, _, err := c.Fetch(ctx, bn.manifest.Root)
+			if err == nil {
+				t.Fatalf("site livré malgré l'attaque (%d octets)", len(data))
+			}
+			// l'attaque cesse : le site redevient accessible (pas de blocage durable)
+			bn.corruptChunks.Store(false)
+			bn.forgeManifest.Store(false)
+			eventually(t, 10*time.Second, "site inaccessible après la fin de l'attaque", func() bool {
+				return bn.fetchSite(c) == nil
+			})
+		})
+	}
+}
+
+// Scénario 8 (attaque) : un relais pirate, absent de la liste signée par la
+// racine, tente de se fédérer. Aucun relais officiel ne le relie et il
+// n'apparaît dans aucun circuit.
+func TestBancRelaisPirate(t *testing.T) {
+	bn := newBench(t, 3)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := log.New(io.Discard, "", 0)
+	pirate := broker.New(broker.Config{RootKey: bn.rootPub, MintBits: testBits, Logger: quiet}, broker.NewMeshOrigin()) // comme un vrai relais caché d'app
+	// il se présente comme relais caché d'une app, la seule porte d'entrée
+	// pour une clé hors liste ; les relais officiels du banc n'en acceptent pas
+	if err := pirate.EnableMesh(broker.MeshConfig{Key: priv, Every: 100 * time.Millisecond, LoadEvery: -1,
+		Volunteer: true, Official: bn.list.Relays}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pirate.RunMesh(ctx)
+	time.Sleep(time.Second) // plusieurs tentatives de fédération
+	if n := pirate.MeshLinks(); n != 0 {
+		t.Fatalf("le pirate a obtenu %d liaison(s)", n)
+	}
+	for i, r := range bn.relays {
+		if n := r.b.MeshLinks(); n != len(bn.relays)-1 {
+			t.Fatalf("relais %d : %d liaisons (le pirate a été accepté ?)", i, n)
+		}
+	}
+	for range 5 {
+		c, err := bn.dial(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasKey(c.CircuitKeys(), pub) {
+			t.Fatal("relais pirate dans un circuit")
+		}
+		bn.checkCircuit(c, 0)
+		_ = c.Close()
+	}
 }
