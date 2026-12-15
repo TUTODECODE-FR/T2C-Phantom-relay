@@ -57,6 +57,8 @@ T2C Phantom se compose de **trois dépôts** complémentaires. Ils partagent la 
 - Il ne transporte **que du contenu signé par TUTODECODE** : jamais « tout Internet ». Faire tourner un relais ne fait courir aucun des risques d'un relais de sortie Tor.
 - Il ne peut **rien modifier** : chaque site, cours et document est signé par la clé de TUTODECODE et vérifié par l'application de chaque membre.
 - Au milieu d'un circuit, il ne voit **ni qui est le membre ni ce qu'il demande** : seulement des cellules chiffrées de taille fixe.
+- **Les adresses IP** : les membres entrent par Cloudflare, qui voit leur IP et absorbe les attaques par saturation (DDoS). Le relais ne lit pas l'IP que Cloudflare lui transmet et ne garde rien qui identifie un membre ; les bénévoles ne voient jamais l'IP d'un membre. Un tricheur est banni par sa **clé** (32 octets), dont chaque nouvel exemplaire coûte un calcul, jamais par une empreinte de son appareil.
+- **Bénévole porte d'entrée (rare)** : avant de vérifier son adresse, le relais exige une note dans l'annuaire DNS de son nom (`_t2c-relay.<nom>` TXT `k=<clé>`). Seul le propriétaire du nom peut l'écrire : personne ne peut envoyer le relais frapper chez un inconnu.
 
 Détail complet du modèle de menaces : **[SECURITY.md](SECURITY.md)**.
 
