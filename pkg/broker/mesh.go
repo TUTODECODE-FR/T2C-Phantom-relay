@@ -249,7 +249,7 @@ func (b *Broker) EnableMesh(cfg MeshConfig) error {
 	if cfg.PublicURL != "" {
 		u, _, ok := publicMeshURL(cfg.PublicURL)
 		if !ok || !cfg.Volunteer {
-			return errors.New("mesh: adresse publique invalide (ws:// ou wss://hôte[:port]/v1/ws, relais bénévole seulement)")
+			return errors.New("mesh: adresse publique invalide (schéma ws ou wss, hôte[:port]/v1/ws, relais bénévole seulement)")
 		}
 		if _, strict := strictPublicURL(u); !strict && !cfg.AllowPrivateProbe {
 			return errors.New("mesh: adresse publique refusée : wss://nom-de-domaine[:443|:8443]/v1/ws (pas d'adresse IP), avec l'enregistrement DNS _t2c-relay.<nom> TXT \"k=<clé publique>\"")

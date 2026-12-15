@@ -73,8 +73,8 @@ func TestProbe(t *testing.T) {
 }
 
 func TestPublicAddressChecks(t *testing.T) {
-	for _, a := range []string{"", "http://x/v1/ws", "ws:///v1/ws", "ws://u:p@x/v1/ws", "ws://x/v1/ws?a=1",
-		"ws://x/autre", "ws://x/v1/ws#k=1", "wss://" + strings.Repeat("a", 250) + "/v1/ws", "hidden:x"} {
+	for _, a := range []string{"", "http://x/v1/ws", "ws:///v1/ws", "ws://u:p@x/v1/ws", "ws://x/v1/ws?a=1", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- adresses à REFUSER (test)
+		"ws://x/autre", "ws://x/v1/ws#k=1", "wss://" + strings.Repeat("a", 250) + "/v1/ws", "hidden:x"} { // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- adresses à REFUSER (test)
 		if _, _, ok := publicMeshURL(a); ok {
 			t.Fatalf("adresse acceptée à tort : %q", a)
 		}
@@ -313,7 +313,7 @@ func TestPublicEntryFamilyFromAddr(t *testing.T) {
 
 // Production : forme stricte de l'adresse annoncée (wss, nom, port 443/8443).
 func TestStrictPublicURL(t *testing.T) {
-	for _, a := range []string{"ws://relais.example/v1/ws", "wss://185.233.100.85/v1/ws", "wss://[2001:db8::1]/v1/ws",
+	for _, a := range []string{"ws://relais.example/v1/ws", "wss://185.233.100.85/v1/ws", "wss://[2001:db8::1]/v1/ws", // nosemgrep: javascript.lang.security.detect-insecure-websocket.detect-insecure-websocket -- adresses à REFUSER (test)
 		"wss://relais.example:22/v1/ws", "wss://relais.example:80/v1/ws", "wss://localhost/v1/ws", "wss://intranet/v1/ws"} {
 		if _, ok := strictPublicURL(a); ok {
 			t.Fatalf("adresse acceptée à tort en production : %q", a)

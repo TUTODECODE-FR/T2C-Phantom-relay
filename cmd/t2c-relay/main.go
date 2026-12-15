@@ -355,7 +355,7 @@ func runVolunteer(rootHex, identityFile, officialList, publicURL, listen string,
 			}
 		}
 	}()
-	// ws:// en clair accepté : l'authenticité vient de la clé (poignée de main en
+	// WebSocket en clair (schéma ws) accepté : l'authenticité vient de la clé (poignée de main en
 	// oignon), le contenu des circuits est chiffré de bout en bout
 	if insecure || certFile == "" {
 		err = srv.ListenAndServe()
