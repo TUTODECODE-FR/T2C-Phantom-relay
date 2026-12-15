@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
@@ -28,7 +29,8 @@ func publicVolunteer(t *testing.T, off ed25519.PublicKey) (*Broker, string, *htt
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	u := "ws" + strings.TrimPrefix(srv.URL, "http") + "/v1/ws"
-	if err := b.EnableMesh(MeshConfig{Key: k, Volunteer: true, PublicURL: u, Allow: []ed25519.PublicKey{off}}); err != nil {
+	if err := b.EnableMesh(MeshConfig{Key: k, Volunteer: true, PublicURL: u, Allow: []ed25519.PublicKey{off},
+		AllowPrivateProbe: true}); err != nil {
 		t.Fatal(err)
 	}
 	return b, u, srv
@@ -306,5 +308,103 @@ func TestPublicEntryFamilyFromAddr(t *testing.T) {
 	probe(l1)
 	if l1.pubFamily != off.familyOf("", l1.key) {
 		t.Fatal("TestFamilyOf ignoré pour la famille d'entrée")
+	}
+}
+
+// Production : forme stricte de l'adresse annoncée (wss, nom, port 443/8443).
+func TestStrictPublicURL(t *testing.T) {
+	for _, a := range []string{"ws://relais.example/v1/ws", "wss://185.233.100.85/v1/ws", "wss://[2001:db8::1]/v1/ws",
+		"wss://relais.example:22/v1/ws", "wss://relais.example:80/v1/ws", "wss://localhost/v1/ws", "wss://intranet/v1/ws"} {
+		if _, ok := strictPublicURL(a); ok {
+			t.Fatalf("adresse acceptée à tort en production : %q", a)
+		}
+	}
+	for a, want := range map[string]string{"wss://Relais.Example/v1/ws": "relais.example:443", "wss://relais.example:8443/v1/ws": "relais.example:8443",
+		"wss://relais.example:443/v1/ws": "relais.example:443"} {
+		if got, ok := strictPublicURL(a); !ok || got != want {
+			t.Fatalf("%q : %q %v, attendu %q", a, got, ok, want)
+		}
+	}
+}
+
+// Production : sans TXT « k=<clé> » sur le nom annoncé, aucune connexion.
+func TestProbeNeedsTXT(t *testing.T) {
+	key := hex.EncodeToString(make([]byte, 32))
+	asked := ""
+	old := lookupTXT
+	t.Cleanup(func() { lookupTXT = old })
+	lookupTXT = func(_ context.Context, name string) ([]string, error) {
+		asked = name
+		return []string{"v=autre", "k=" + strings.Repeat("ab", 32)}, nil
+	}
+	strict := officialMesh(t, false)
+	if strict.probeOnce1("wss://relais.example/v1/ws", key) {
+		t.Fatal("sonde acceptée sans TXT portant la clé")
+	}
+	if asked != "_t2c-relay.relais.example" {
+		t.Fatalf("TXT demandé : %q", asked)
+	}
+	ctx := context.Background()
+	if !probeTXTOK(ctx, "relais.example", strings.Repeat("ab", 32)) || !probeTXTOK(ctx, "relais.example", strings.Repeat("AB", 32)) {
+		t.Fatal("TXT portant la clé refusé")
+	}
+	asked = ""
+	if strict.probeOnce1("wss://185.233.100.85/v1/ws", key) || asked != "" {
+		t.Fatal("adresse IP : aucune résolution ni connexion attendue")
+	}
+}
+
+// Limitation : une cible une fois par cinquième de période, quelle que soit
+// la clé ; une clé en échec attend de plus en plus, même reconnectée.
+func TestProbeGate(t *testing.T) {
+	m := officialMesh(t, false)
+	m.cfg.ProbeEvery = 10 * time.Minute
+	now := time.Now()
+	if !m.probeGate("k1", "relais.example:443", now) {
+		t.Fatal("première sonde refusée")
+	}
+	if m.probeGate("k2", "relais.example:443", now.Add(time.Minute)) {
+		t.Fatal("même cible sondée deux fois en rafale (autre clé)")
+	}
+	if !m.probeGate("k2", "relais.example:443", now.Add(2*time.Minute+time.Second)) {
+		t.Fatal("cible bloquée au-delà de la limite")
+	}
+	m.probeResult("k3", false, now)
+	m.probeResult("k3", false, now)
+	m.probeResult("k3", false, now)
+	if m.probeGate("k3", "autre.example:443", now.Add(7*time.Minute)) {
+		t.Fatal("clé en échec (3 fois) sondée avant 8 min")
+	}
+	if !m.probeGate("k3", "autre.example:443", now.Add(8*time.Minute+time.Second)) {
+		t.Fatal("clé en échec jamais resondée")
+	}
+	for i := 0; i < 20; i++ {
+		m.probeResult("k4", false, now)
+	}
+	if m.probeGate("k4", "x.example:443", now.Add(probeBackoffMax-time.Second)) || !m.probeGate("k4", "x.example:443", now.Add(probeBackoffMax+time.Second)) {
+		t.Fatal("attente maximale de 6 h non respectée")
+	}
+	m.probeResult("k4", true, now)
+	if !m.probeGate("k4", "y.example:443", now) {
+		t.Fatal("réussite : compteur d'échecs non remis à zéro")
+	}
+}
+
+// Limitation par IP résolue : plusieurs noms vers la même IP = une sonde.
+func TestIPGate(t *testing.T) {
+	m := officialMesh(t, false)
+	m.cfg.ProbeEvery = 10 * time.Minute
+	now, ip := time.Now(), net.ParseIP("203.0.113.7")
+	if !m.ipGate(ip, now) {
+		t.Fatal("première sonde refusée")
+	}
+	if m.ipGate(ip, now.Add(time.Minute)) {
+		t.Fatal("même IP sondée deux fois en rafale")
+	}
+	if !m.ipGate(net.ParseIP("203.0.113.8"), now.Add(time.Minute)) {
+		t.Fatal("autre IP bloquée")
+	}
+	if !m.ipGate(ip, now.Add(2*time.Minute+time.Second)) {
+		t.Fatal("IP bloquée au-delà de la limite")
 	}
 }

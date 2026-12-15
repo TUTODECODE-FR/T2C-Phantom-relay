@@ -16,6 +16,9 @@
 //
 // Sans -public-url il reste caché (milieu de circuit, aucune écoute) ; avec,
 // il devient aussi relais d'ENTRÉE une fois l'adresse vérifiée par un officiel.
+// L'adresse doit être un NOM (pas une IP), port 443 ou 8443, et ce nom doit
+// publier l'enregistrement DNS « _t2c-relay.<nom> TXT "k=<clé publique>" » :
+// sans lui, aucun officiel ne s'y connecte.
 //
 // Mises à jour signées (pkg/updater) : -auto-update on|notify|off. Défaut :
 // « on » pour un bénévole (installe la release signée par la clé de mise à
@@ -84,7 +87,7 @@ func main() {
 	volBits := flag.Int("volunteer-bits", broker.DefaultVolunteerBits, "preuve de travail exigée d'un relais bénévole")
 	volunteer := flag.Bool("volunteer", false, "relais BÉNÉVOLE : se relie aux relais officiels (-official), ne signe rien")
 	officialList := flag.String("official", "", "bénévole : relais officiels (wss://hôte/v1/ws#k=<clé hex>, séparés par des virgules)")
-	publicURL := flag.String("public-url", "", "bénévole : adresse publique ws(s)://hôte:port/v1/ws (relais d'entrée ; vue des membres qui s'y connectent)")
+	publicURL := flag.String("public-url", "", "bénévole : adresse publique wss://nom-de-domaine[:443|:8443]/v1/ws (relais d'entrée ; vue des membres qui s'y connectent) ; le nom doit porter le TXT _t2c-relay.<nom> \"k=<clé publique>\"")
 	volExit := flag.Bool("exit", false, "bénévole : accepte aussi d'être sortie de circuit")
 	identityFile := flag.String("identity", "/etc/t2c/volunteer-identity.json", "bénévole : identité du relais (avec preuve de travail, créée si absente)")
 	flag.StringVar(&upd.mode, "auto-update", "", "mises à jour signées du relais : on, notify ou off (défaut : on pour -volunteer, notify pour un officiel)")

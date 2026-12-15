@@ -47,7 +47,122 @@ const (
 	dirStale          = 8 * time.Minute
 )
 
-var errProbe = errors.New("mesh: sonde servie")
+var (
+	errProbe   = errors.New("mesh: sonde servie")
+	errProbeIP = errors.New("mesh: adresse IP déjà sondée récemment")
+)
+
+// probeTXTPrefix : enregistrement DNS « _t2c-relay.<hôte> TXT "k=<clé hex>" »
+// que le bénévole publie sur son propre nom : il prouve que le titulaire du
+// nom consent à être sondé AVANT toute connexion (un tiers ne reçoit rien).
+const (
+	probeTXTPrefix  = "_t2c-relay."
+	probeBackoffMax = 6 * time.Hour
+	probeGateMax    = 4096 // entrées de limitation gardées (clés, cibles)
+)
+
+// lookupTXT : résolution DNS (remplacée dans les tests).
+var lookupTXT = net.DefaultResolver.LookupTXT
+
+// strictPublicURL : forme exigée en production d'une adresse annoncée, déjà
+// normalisée par publicMeshURL : wss:// seulement, un NOM (pas d'adresse IP),
+// port 443 ou 8443. Renvoie la cible « hôte:port » (limitation des sondes).
+func strictPublicURL(wsURL string) (target string, ok bool) {
+	u, err := url.Parse(wsURL)
+	if err != nil || u.Scheme != "wss" {
+		return "", false
+	}
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if port == "" {
+		port = "443"
+	}
+	if net.ParseIP(host) != nil || !strings.Contains(strings.Trim(host, "."), ".") || (port != "443" && port != "8443") {
+		return "", false
+	}
+	return net.JoinHostPort(strings.TrimSuffix(host, "."), port), true
+}
+
+// probeTXTOK : le nom de l'adresse publie-t-il la clé key ?
+func probeTXTOK(ctx context.Context, host, key string) bool {
+	txts, err := lookupTXT(ctx, probeTXTPrefix+host)
+	if err != nil {
+		return false
+	}
+	for _, t := range txts {
+		if strings.EqualFold(strings.TrimSpace(t), "k="+key) {
+			return true
+		}
+	}
+	return false
+}
+
+// probeGate : sonde permise maintenant ? Une même cible (hôte:port) au plus
+// une fois par cinquième de période, quelle que soit la clé qui l'annonce ;
+// une clé en échec attend deux fois plus à chaque échec (jusqu'à 6 h), même
+// si elle se reconnecte.
+func (m *mesh) probeGate(key, target string, now time.Time) bool {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	if m.keyNext == nil {
+		m.keyNext, m.keyFails, m.targetNext = map[string]time.Time{}, map[string]int{}, map[string]time.Time{}
+	}
+	if len(m.keyNext)+len(m.targetNext) > probeGateMax {
+		for k, t := range m.targetNext {
+			if now.After(t) {
+				delete(m.targetNext, k)
+			}
+		}
+		for k, t := range m.keyNext {
+			if now.After(t.Add(probeBackoffMax)) {
+				delete(m.keyNext, k)
+				delete(m.keyFails, k)
+			}
+		}
+	}
+	if now.Before(m.keyNext[key]) || now.Before(m.targetNext[target]) {
+		return false
+	}
+	m.targetNext[target] = now.Add(m.probeEvery() / 5)
+	return true
+}
+
+// ipGate : une même adresse IP jointe au plus une fois par cinquième de
+// période, quel que soit le nom (avec son TXT) qui y mène : mille noms d'un
+// attaquant pointant vers un tiers ne valent qu'une sonde.
+func (m *mesh) ipGate(ip net.IP, now time.Time) bool {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	if m.ipNext == nil {
+		m.ipNext = map[string]time.Time{}
+	}
+	if len(m.ipNext) > probeGateMax {
+		for k, t := range m.ipNext {
+			if now.After(t) {
+				delete(m.ipNext, k)
+			}
+		}
+	}
+	k := ip.String()
+	if now.Before(m.ipNext[k]) {
+		return false
+	}
+	m.ipNext[k] = now.Add(m.probeEvery() / 5)
+	return true
+}
+
+// probeResult : réussite = compteur d'échecs remis à zéro ; échec = attente doublée.
+func (m *mesh) probeResult(key string, ok bool, now time.Time) {
+	m.gateMu.Lock()
+	defer m.gateMu.Unlock()
+	if ok {
+		delete(m.keyNext, key)
+		delete(m.keyFails, key)
+		return
+	}
+	n := min(m.keyFails[key]+1, 16)
+	m.keyFails[key] = n
+	m.keyNext[key] = now.Add(min(m.probeEvery()/5<<(n-1), probeBackoffMax))
+}
 
 // publicMeshURL : adresse annoncée → forme normalisée « ws(s)://hôte/v1/ws » et
 // point de fédération « ws(s)://hôte/v1/mesh ». Rien d'autre n'est accepté
@@ -95,7 +210,7 @@ func publicIP(ip net.IP) bool {
 // contrôlée au moment même de la connexion (après résolution DNS) : un nom
 // qui pointe vers un réseau interne est refusé, même s'il change entre-temps.
 // onIP (facultatif) reçoit l'adresse effectivement jointe.
-func (m *mesh) publicDialer(onIP ...func(net.IP)) *websocket.Dialer {
+func (m *mesh) publicDialer(onIP ...func(net.IP) error) *websocket.Dialer {
 	allow := m.cfg.AllowPrivateProbe
 	nd := &net.Dialer{Timeout: probeTimeout, Control: func(_, address string, _ syscall.RawConn) error {
 		host, _, err := net.SplitHostPort(address)
@@ -107,7 +222,9 @@ func (m *mesh) publicDialer(onIP ...func(net.IP)) *websocket.Dialer {
 			return errors.New("mesh: adresse non publique refusée")
 		}
 		for _, f := range onIP {
-			f(ip)
+			if err := f(ip); err != nil {
+				return err
+			}
 		}
 		return nil
 	}}
@@ -129,6 +246,18 @@ func (m *mesh) probe(l *link) {
 	if l.addr == "" || !l.probing.CompareAndSwap(false, true) {
 		return
 	}
+	target := l.addr
+	if !m.cfg.AllowPrivateProbe {
+		var ok bool
+		if target, ok = strictPublicURL(l.addr); !ok {
+			l.probing.Store(false)
+			return
+		}
+	}
+	if !m.probeGate(l.key, target, time.Now()) {
+		l.probing.Store(false)
+		return
+	}
 	select {
 	case m.probeSem <- struct{}{}:
 	default: // trop de sondes en cours : la prochaine ronde s'en charge
@@ -138,6 +267,7 @@ func (m *mesh) probe(l *link) {
 	go func() {
 		defer func() { <-m.probeSem; l.probing.Store(false) }()
 		ok, ip := m.probeOnce(l.addr, l.key)
+		m.probeResult(l.key, ok, time.Now())
 		if ok {
 			// famille d'un relais d'ENTRÉE : celle de l'adresse ANNONCÉE (là où
 			// les membres se connectent), pas celle de sa liaison avec nous ;
@@ -180,15 +310,31 @@ func (m *mesh) publicFamilyCount(fam string, self *link) int {
 
 // probeOnce : l'adresse répond-elle avec la clé key ? Aucune liaison créée.
 // ip : adresse effectivement jointe (après résolution, publique sauf en test).
+// En production, rien n'est joint sans adresse stricte (strictPublicURL) ni
+// enregistrement TXT du nom portant la clé : impossible de faire contacter
+// par un relais officiel un serveur dont le titulaire n'a rien demandé.
 func (m *mesh) probeOnce(addr, key string) (ok bool, ip net.IP) {
-	_, meshURL, ok := publicMeshURL(addr)
+	wsURL, meshURL, ok := publicMeshURL(addr)
 	pub, err := trust.ParsePublicKey(key)
 	if !ok || err != nil {
 		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
 	defer cancel()
-	ws, _, err := m.publicDialer(func(i net.IP) { ip = i }).DialContext(ctx, meshURL, nil)
+	if !m.cfg.AllowPrivateProbe {
+		target, strict := strictPublicURL(wsURL)
+		host, _, _ := net.SplitHostPort(target)
+		if !strict || !probeTXTOK(ctx, host, key) {
+			return false, nil
+		}
+	}
+	ws, _, err := m.publicDialer(func(i net.IP) error {
+		if !m.cfg.AllowPrivateProbe && !m.ipGate(i, time.Now()) {
+			return errProbeIP
+		}
+		ip = i
+		return nil
+	}).DialContext(ctx, meshURL, nil)
 	if err != nil || ip == nil {
 		return false, nil
 	}

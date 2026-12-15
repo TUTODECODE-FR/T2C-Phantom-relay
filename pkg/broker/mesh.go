@@ -128,13 +128,19 @@ type mesh struct {
 	routes map[string]route // pair distant → liaison par laquelle il a écrit
 	load   loadState
 
-	probeSem  chan struct{} // sondes d'adresses publiques en cours
-	demandSem chan struct{} // connexions à la demande vers des bénévoles publics
-	dir       volDir        // bénévole : annuaire signé d'un officiel
-	dirBusy   atomic.Bool
-	listMu    sync.Mutex // officiel : annuaire signé gardé quelques secondes
-	listRaw   []byte
-	listAt    time.Time
+	probeSem chan struct{} // sondes d'adresses publiques en cours
+	// limitation des sondes (voir probeGate), sous gateMu
+	gateMu     sync.Mutex
+	keyNext    map[string]time.Time // clé → prochaine sonde permise
+	keyFails   map[string]int       // clé → échecs consécutifs
+	targetNext map[string]time.Time // hôte:port → prochaine sonde permise
+	ipNext     map[string]time.Time // IP résolue → prochaine sonde permise
+	demandSem  chan struct{}        // connexions à la demande vers des bénévoles publics
+	dir        volDir               // bénévole : annuaire signé d'un officiel
+	dirBusy    atomic.Bool
+	listMu     sync.Mutex // officiel : annuaire signé gardé quelques secondes
+	listRaw    []byte
+	listAt     time.Time
 }
 
 type route struct {
@@ -244,6 +250,9 @@ func (b *Broker) EnableMesh(cfg MeshConfig) error {
 		u, _, ok := publicMeshURL(cfg.PublicURL)
 		if !ok || !cfg.Volunteer {
 			return errors.New("mesh: adresse publique invalide (ws:// ou wss://hôte[:port]/v1/ws, relais bénévole seulement)")
+		}
+		if _, strict := strictPublicURL(u); !strict && !cfg.AllowPrivateProbe {
+			return errors.New("mesh: adresse publique refusée : wss://nom-de-domaine[:443|:8443]/v1/ws (pas d'adresse IP), avec l'enregistrement DNS _t2c-relay.<nom> TXT \"k=<clé publique>\"")
 		}
 		m.cfg.PublicURL = u
 	}
