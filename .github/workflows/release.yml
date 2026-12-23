@@ -1,0 +1,91 @@
+# Release signée du relais, déclenchée seulement par une étiquette vX.Y.Z.
+# Double accord : l'étiquette est posée à la main, puis le job attend
+# l'approbation de l'environnement « release » (Settings → Environments →
+# release → Required reviewers).
+# Signature : attestation de provenance Sigstore (sans clé) sur chaque binaire.
+# Vérifier : gh attestation verify t2c-relay-linux-amd64 -R TUTODECODE-FR/T2C-Phantom-relay
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, signature et publication
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write # créer la release
+      id-token: write # signature Sigstore sans clé
+      attestations: write
+    steps:
+      - name: Étiquette valide ?
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::étiquette $TAG : attendu vX.Y.Z"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # go.mod : replace t2c => ../T2C-Phantom
+      - name: Dépôt client
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          repository: TUTODECODE-FR/T2C-Phantom
+          path: .t2c-client
+      - name: Client à côté du dépôt
+        run: |
+          echo "PHANTOM_SHA=$(git -C .t2c-client rev-parse HEAD)" >> "$GITHUB_ENV"
+          mv .t2c-client ../T2C-Phantom
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false # pas de cache dans un job de release
+
+      - name: Tests
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Binaires
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir dist
+          for t in linux/amd64 linux/arm64 linux/arm windows/amd64 darwin/amd64 darwin/arm64 freebsd/amd64; do
+            os=${t%/*}; arch=${t#*/}; ext=; [ "$os" = windows ] && ext=.exe
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -buildid= -X t2c/pkg/buildinfo.Version=$TAG" \
+              -o "dist/t2c-relay-$os-$arch$ext" ./cmd/t2c-relay
+          done
+          cd dist && sha256sum t2c-relay-* > SHA256SUMS && cat SHA256SUMS
+
+      - name: Attestation de provenance (Sigstore)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/t2c-relay-*, dist/SHA256SUMS"
+
+      - name: Publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat > notes.md <<EOF
+          Binaires construits par GitHub Actions depuis $TAG ; client T2C-Phantom au commit $PHANTOM_SHA.
+
+          Vérifier un binaire :
+          \`gh attestation verify t2c-relay-linux-amd64 -R ${GITHUB_REPOSITORY}\`
+          puis \`sha256sum -c SHA256SUMS --ignore-missing\`.
+          EOF
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-file notes.md
