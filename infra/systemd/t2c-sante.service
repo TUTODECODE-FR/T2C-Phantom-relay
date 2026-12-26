@@ -1,0 +1,54 @@
+# Sonde de santé du relais T2C, lancée toutes les 5 minutes par t2c-sante.timer.
+#   /etc/systemd/system/t2c-sante.service
+# Réglages : /etc/t2c/sante.env (T2C_HEALTH_URL, T2C_ALERT_URL facultative).
+# Voir infra/ALERTE-SANTE.md (installation, test, retour arrière).
+[Unit]
+Description=T2C : sonde de santé du relais
+Documentation=https://github.com/TUTODECODE-FR/T2C-Phantom-relay/blob/main/infra/ALERTE-SANTE.md
+After=network-online.target t2c-relay.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/t2c/sante.env
+ExecStart=/usr/local/bin/t2c-sante
+TimeoutStartSec=60
+
+# état précédent (sain/malade) gardé entre deux passages, effacé au redémarrage
+RuntimeDirectory=t2c-sante
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
+# utilisateur éphémère, sans aucun droit
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+# système en lecture seule, rien d'autre visible que le nécessaire
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# réseau : HTTP vers le relais (et la notification), socket unix du journal
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
