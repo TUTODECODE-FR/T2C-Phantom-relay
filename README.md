@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://tutodecode.org"><img src="https://raw.githubusercontent.com/TUTODECODE-FR/T2DECODE/main/assets/TDC.png" width="112" height="112" alt="T2C Phantom relay"></a>
+<a href="https://tutodecode.org"><img src="docs/images/banniere.jpg" width="100%" alt="Phantom relay : Le relais du réseau T2C Phantom, en test"></a>
 
 <h1>TUTODECODE / T2C Phantom relay</h1>
 
